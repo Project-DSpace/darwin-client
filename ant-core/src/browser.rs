@@ -125,6 +125,9 @@ pub enum BrowserError {
     /// Public DataMap encoding or decoding failed.
     #[error("DataMap serialization failed: {0}")]
     DataMap(String),
+    /// An envelope's payment record could not be read, revealed or opened.
+    #[error("envelope record: {0}")]
+    Record(String),
 }
 
 /// BLAKE3-address bytes using the same lowercase hexadecimal representation as
@@ -266,6 +269,74 @@ pub fn decrypt_public_file(
     self_encryption::decrypt(&data_map, &encrypted_chunks)
         .map(|bytes| bytes.to_vec())
         .map_err(|error| BrowserError::SelfEncryption(error.to_string()))
+}
+
+/// The salted hash a private file's envelope holds: BLAKE3 of the 32-byte
+/// `salt` followed by `data_map` ([`ant_listings::salted_hash`]).
+///
+/// `data_map` is the file's data map exactly as
+/// [`ant_listings::encode_data_map`] writes it, the only bytes a reveal of
+/// the envelope accepts; other bytes are refused, so no envelope is paid for
+/// that can never be revealed. For a file encrypted with
+/// `BrowserFileEncryptor` (or [`encrypt_public_file`]), those bytes are the
+/// content of its last record: the public data-map record, whose content is
+/// `encode_data_map` of the published data map. A private upload keeps those
+/// bytes as its data map and does not send that record, since storing it
+/// lets anyone with its address read the file.
+pub fn salted_hash(salt: &[u8], data_map: &[u8]) -> Result<[u8; 32], BrowserError> {
+    let salt = record_salt(salt)?;
+    let decoded: DataMap = rmp_serde::from_slice(data_map)
+        .map_err(|error| BrowserError::DataMap(error.to_string()))?;
+    let encoded = ant_listings::encode_data_map(&decoded)
+        .map_err(|error| BrowserError::DataMap(error.to_string()))?;
+    if encoded != data_map {
+        return Err(BrowserError::DataMap(
+            "the bytes are not the data map's canonical encoding".to_string(),
+        ));
+    }
+    Ok(ant_listings::salted_hash(&salt, data_map))
+}
+
+/// An envelope's payment record (the hex text of
+/// [`ant_listings::EnvelopeProof::to_hex`], as an upload's `.record` holds
+/// it) with the private file's data map and salt added
+/// ([`ant_listings::EnvelopeProof::with_reveal`]), as hex text. The data map
+/// is the bytes [`salted_hash`] was given: for a file encrypted with
+/// `BrowserFileEncryptor`, the content of its last record, the public
+/// data-map record, which a private upload keeps and does not send.
+///
+/// The result is the record a native private upload gives. It opens the
+/// file: whoever holds it can read the file.
+pub fn reveal_record(record: &str, data_map: &[u8], salt: &[u8]) -> Result<String, BrowserError> {
+    let salt = record_salt(salt)?;
+    ant_listings::EnvelopeProof::from_hex(record)
+        .and_then(|record| record.with_reveal(data_map.to_vec(), salt))
+        .and_then(|record| record.to_hex())
+        .map_err(|error| BrowserError::Record(error.to_string()))
+}
+
+/// The data map an envelope's payment record gives, in the bytes
+/// [`ant_listings::encode_data_map`] writes (what `downloadPrivateFile`
+/// takes): the envelope's own data map, or the revealed one of a private
+/// file ([`crate::data::proof_data_map`]). A private file's record that is
+/// not revealed gives no data map: the error says so. The record's payment is
+/// not checked.
+pub fn record_data_map(record: &str) -> Result<Vec<u8>, BrowserError> {
+    let record = ant_listings::EnvelopeProof::from_hex(record)
+        .map_err(|error| BrowserError::Record(error.to_string()))?;
+    let data_map = crate::data::proof_data_map(&record).map_err(BrowserError::Record)?;
+    ant_listings::encode_data_map(&data_map)
+        .map_err(|error| BrowserError::DataMap(error.to_string()))
+}
+
+fn record_salt(salt: &[u8]) -> Result<ant_listings::Salt, BrowserError> {
+    <ant_listings::Salt>::try_from(salt).map_err(|_| {
+        BrowserError::Invalid(format!(
+            "the salt must be {} bytes, not {}",
+            ant_listings::SALT_LEN,
+            salt.len()
+        ))
+    })
 }
 
 fn chunk_infos(data_map: &DataMap) -> Vec<BrowserChunkInfo> {
@@ -903,6 +974,12 @@ mod wasm {
         }
 
         /// Produce the next encrypted record, or `undefined` once all records are staged.
+        ///
+        /// The last record is the public data-map record: its content is the
+        /// published data map as `encode_data_map` writes it, and storing it
+        /// lets anyone with its address read the file. A private upload keeps
+        /// that content as its data map (see `saltedHash`) and does not send
+        /// the record.
         #[wasm_bindgen(js_name = nextRecord)]
         pub fn next_record(&mut self) -> Result<JsValue, JsValue> {
             if self.data_map_record_yielded {
@@ -1051,6 +1128,48 @@ mod wasm {
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         Ok(Uint8Array::from(plaintext.as_slice()))
     }
+
+    /// The salted hash a private file's envelope holds, as 64 lowercase hex
+    /// characters: BLAKE3 of the 32-byte `salt` followed by `dataMap`, the
+    /// data map's canonical bytes (anything else is refused). For a file
+    /// from `BrowserFileEncryptor`, `dataMap` is the content of its last
+    /// record, the public data-map record (`encode_data_map` of the published
+    /// data map): a private upload keeps those bytes as its data map and does
+    /// not send that record.
+    #[wasm_bindgen(js_name = saltedHash)]
+    pub fn salted_hash_wasm(salt: &[u8], data_map: &[u8]) -> Result<String, JsValue> {
+        super::salted_hash(salt, data_map)
+            .map(hex::encode)
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Add a private file's data map and 32-byte salt to its envelope's
+    /// payment record (hex text, as an upload's `.record` holds it) and
+    /// return the revealed record as hex text. `dataMap` is the bytes
+    /// `saltedHash` was given: for a file from `BrowserFileEncryptor`, the
+    /// content of its last record, which a private upload keeps and does not
+    /// send. Refused when they do not match the envelope's salted hash. The
+    /// revealed record opens the file.
+    #[wasm_bindgen(js_name = revealRecord)]
+    pub fn reveal_record_wasm(
+        record: &str,
+        data_map: &[u8],
+        salt: &[u8],
+    ) -> Result<String, JsValue> {
+        super::reveal_record(record, data_map, salt)
+            .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// The canonical data-map bytes an envelope's payment record (hex text)
+    /// gives, for `downloadPrivateFile`: the envelope's own data map, or the
+    /// revealed one of a private file. A private file's record that is not
+    /// revealed gives none, and the error says so. The payment is not checked.
+    #[wasm_bindgen(js_name = recordDataMap)]
+    pub fn record_data_map_wasm(record: &str) -> Result<Uint8Array, JsValue> {
+        let data_map = super::record_data_map(record)
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        Ok(Uint8Array::from(data_map.as_slice()))
+    }
 }
 
 #[cfg(test)]
@@ -1189,6 +1308,170 @@ mod tests {
         assert_eq!(
             decrypt_public_file(data_map, &records).expect("decrypt nested fixture"),
             content
+        );
+    }
+
+    const SALT: [u8; 32] = [3; 32];
+
+    /// The data map self-encryption streams out for `content` read in pieces
+    /// of `piece` bytes.
+    fn streamed_map(content: &[u8], piece: usize) -> DataMap {
+        let pieces = content
+            .chunks(piece)
+            .map(Bytes::copy_from_slice)
+            .collect::<Vec<_>>();
+        let mut stream = self_encryption::stream_encrypt(content.len(), pieces.into_iter())
+            .expect("stream encryption");
+        for chunk in stream.chunks() {
+            chunk.expect("encrypted chunk");
+        }
+        stream.into_datamap().expect("data map")
+    }
+
+    /// A private envelope's payment record before its reveal. Revealing it
+    /// and reading its data map never read the quote.
+    fn unrevealed_record(data_map: &DataMap) -> ant_listings::EnvelopeProof {
+        let envelope = crate::data::EnvelopeOptions::private()
+            .envelope(data_map, Some(&SALT))
+            .expect("envelope");
+        ant_listings::EnvelopeProof {
+            address: envelope.address(),
+            envelope: envelope.to_bytes(),
+            tx_hash: [0x5a; 32],
+            quote: vec![0xc0],
+            data_map: None,
+            salt: None,
+        }
+    }
+
+    #[test]
+    fn salted_hash_is_the_listings_salted_hash_of_a_data_map() {
+        let encrypted = encrypt_public_file(&fixture()).expect("encrypt fixture");
+        let data_map = &encrypted.records.last().expect("data-map record").content;
+        assert_eq!(
+            salted_hash(&SALT, data_map).expect("salted hash"),
+            ant_listings::salted_hash(&SALT, data_map)
+        );
+        // A salt that is not 32 bytes is refused, and so are bytes that are
+        // not a data map's canonical encoding: an encrypted piece, or a data
+        // map with a byte after it.
+        assert!(matches!(
+            salted_hash(&SALT[..31], data_map),
+            Err(BrowserError::Invalid(_))
+        ));
+        assert!(matches!(
+            salted_hash(&SALT, &encrypted.records[0].content),
+            Err(BrowserError::DataMap(_))
+        ));
+        let mut trailing = data_map.clone();
+        trailing.push(0);
+        assert!(matches!(
+            salted_hash(&SALT, &trailing),
+            Err(BrowserError::DataMap(_))
+        ));
+    }
+
+    /// The encryptor's last record, the public data-map record, holds the
+    /// data map's bytes as `encode_data_map` writes them, so its salted hash
+    /// is the one a native private upload of the same file and salt puts in
+    /// its envelope: for a small file and for one whose data map is shrunk
+    /// into child maps.
+    #[test]
+    fn the_last_records_salted_hash_is_a_native_private_envelopes() {
+        let nested = (0..3 * self_encryption::MAX_CHUNK_SIZE + 1)
+            .map(|index| index as u8)
+            .collect::<Vec<_>>();
+        for content in [fixture(), nested] {
+            // As `BrowserFileEncryptor` streams the file: pieces of
+            // MAX_CHUNK_SIZE, then the public data-map record.
+            let browser_map = streamed_map(&content, self_encryption::MAX_CHUNK_SIZE);
+            let (_, last) = crate::client_engine::files::public_map_record(&browser_map)
+                .expect("data-map record");
+            // As a native upload encrypts the file, 8 KiB at a time.
+            let native_map = streamed_map(&content, 8192);
+            assert_eq!(
+                &last[..],
+                ant_listings::encode_data_map(&native_map)
+                    .expect("encode")
+                    .as_slice()
+            );
+            let envelope = crate::data::EnvelopeOptions::private()
+                .envelope(&native_map, Some(&SALT))
+                .expect("envelope");
+            assert_eq!(
+                Some(&salted_hash(&SALT, &last).expect("salted hash")),
+                envelope.salted_hash()
+            );
+            // `encryptPublicFile` ends with the same record.
+            let encrypted = encrypt_public_file(&content).expect("encrypt");
+            assert_eq!(
+                encrypted.records.last().expect("data-map record").content,
+                last.to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn a_revealed_record_gives_its_data_map_and_an_unrevealed_one_none() {
+        let encrypted = encrypt_public_file(&fixture()).expect("encrypt fixture");
+        let data_map = encrypted
+            .records
+            .last()
+            .expect("data-map record")
+            .content
+            .clone();
+        let map: DataMap = rmp_serde::from_slice(&data_map).expect("data map");
+        let record = unrevealed_record(&map);
+        let text = record.to_hex().expect("hex");
+
+        let unrevealed = record_data_map(&text).unwrap_err();
+        assert!(
+            matches!(&unrevealed, BrowserError::Record(message)
+                if message.contains("doesn't reveal its data map")),
+            "{unrevealed}"
+        );
+
+        let revealed = reveal_record(&text, &data_map, &SALT).expect("reveal");
+        let parsed = ant_listings::EnvelopeProof::from_hex(&revealed).expect("revealed record");
+        assert_eq!(parsed.data_map.as_deref(), Some(data_map.as_slice()));
+        assert_eq!(parsed.salt, Some(SALT));
+        assert_eq!(
+            ant_listings::EnvelopeProof {
+                data_map: None,
+                salt: None,
+                ..parsed
+            },
+            record
+        );
+        assert_eq!(record_data_map(&revealed).expect("data map"), data_map);
+
+        // A wrong salt, a salt that is not 32 bytes, and text that is not a
+        // record are refused.
+        assert!(matches!(
+            reveal_record(&text, &data_map, &[4; 32]),
+            Err(BrowserError::Record(_))
+        ));
+        assert!(matches!(
+            reveal_record(&text, &data_map, &SALT[..16]),
+            Err(BrowserError::Invalid(_))
+        ));
+        assert!(matches!(
+            reveal_record("not a record", &data_map, &SALT),
+            Err(BrowserError::Record(_))
+        ));
+
+        // A readable envelope's record gives the data map it carries.
+        let readable = crate::data::EnvelopeOptions::unlisted()
+            .envelope(&map, None)
+            .expect("envelope");
+        let readable = ant_listings::EnvelopeProof {
+            address: readable.address(),
+            envelope: readable.to_bytes(),
+            ..record
+        };
+        assert_eq!(
+            record_data_map(&readable.to_hex().expect("hex")).expect("data map"),
+            data_map
         );
     }
 }
