@@ -1755,15 +1755,90 @@ fn check_envelope_options(visibility: &Visibility) -> Result<()> {
     }
 }
 
+/// The envelope choices of an upload of pieces encrypted on another device
+/// ([`Client::file_upload_encrypted_with_payer`]), with the salted hash its
+/// envelope is built from; `None` when `visibility` needs no envelope.
+///
+/// Refuses, before anything is read or paid, a readable upload (this client
+/// never holds the data map, so it can't publish it), a salted hash for
+/// choices that need no envelope, and choices that need one without it.
+fn encrypted_upload_envelope(
+    visibility: &Visibility,
+    salted_hash: Option<[u8; 32]>,
+) -> Result<Option<(&EnvelopeOptions, EnvelopeFrom<'static>)>> {
+    let readable = match visibility {
+        Visibility::Public => true,
+        Visibility::Private => false,
+        Visibility::Envelope(options) => options.readable,
+    };
+    if readable {
+        return Err(Error::InvalidData(
+            "pieces encrypted on another device are uploaded private: the data map stays on \
+             that device, so the upload can't be readable"
+                .into(),
+        ));
+    }
+    match (visibility.envelope_options(), salted_hash) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(Error::InvalidData(
+            "a salted hash was given, but these choices store no envelope: give a salted hash \
+             only when the choices need an envelope"
+                .into(),
+        )),
+        (Some(options), Some(salted_hash)) => {
+            Ok(Some((options, EnvelopeFrom::SaltedHash(salted_hash))))
+        }
+        (Some(_), None) => Err(Error::InvalidData(
+            "these choices store a private envelope, which is built from the data map's salted \
+             hash: give the salted hash"
+                .into(),
+        )),
+    }
+}
+
+/// Read the records body at `path` ([`records_body`](super::super::records_body))
+/// into a new spill, one piece at a time, on a blocking thread.
+async fn read_records_body_to_spill(path: PathBuf) -> Result<ChunkSpill> {
+    tokio::task::spawn_blocking(move || -> Result<ChunkSpill> {
+        let mut spill = ChunkSpill::new()?;
+        let body = std::io::BufReader::new(std::fs::File::open(&path)?);
+        super::super::records_body::read_records_body(body, |piece| spill.push(piece))?;
+        Ok(spill)
+    })
+    .await
+    .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?
+}
+
 /// Build an upload's envelope for `data_map`: a private one with `salt`.
 fn build_upload_envelope(
     options: &EnvelopeOptions,
     data_map: &DataMap,
     salt: Option<ant_listings::Salt>,
 ) -> Result<(UploadEnvelope, Bytes)> {
-    let envelope = options
-        .envelope(data_map, salt.as_ref())
-        .map_err(|e| Error::InvalidData(format!("cannot build the envelope: {e}")))?;
+    upload_envelope(options.envelope(data_map, salt.as_ref()), salt)
+}
+
+/// What an upload's envelope is built from, besides the uploader's choices.
+#[derive(Clone, Copy)]
+enum EnvelopeFrom<'a> {
+    /// The data map this client encrypted the file to. A private envelope
+    /// gets the upload's own salt ([`upload_salt`]), and its record reveals
+    /// the data map and the salt.
+    DataMap(&'a DataMap),
+    /// The salted hash of a data map made on another device
+    /// ([`ant_listings::salted_hash`]), which keeps the data map and the
+    /// salt: the envelope is private, and its record reveals nothing.
+    SaltedHash([u8; 32]),
+}
+
+/// An upload's envelope as built (`built`), with the salt of a private one
+/// this client holds, and the bytes its record stores.
+fn upload_envelope(
+    built: std::result::Result<ant_listings::Envelope, ant_listings::EnvelopeError>,
+    salt: Option<ant_listings::Salt>,
+) -> Result<(UploadEnvelope, Bytes)> {
+    let envelope =
+        built.map_err(|e| Error::InvalidData(format!("cannot build the envelope: {e}")))?;
     let (address, bytes) = crate::client_engine::files::envelope_record(&envelope);
     info!(
         "Envelope upload: envelope chunk ({} bytes, flags {:#04x}) at address {}",
@@ -3972,7 +4047,7 @@ impl Client {
         proof: Option<&[u8]>,
     ) {
         let network = self.require_evm_network().ok();
-        self.complete_upload_envelope(envelope, data_map, proof, network)
+        self.complete_upload_envelope(envelope, Some(data_map), proof, network)
             .await;
     }
 
@@ -4102,6 +4177,59 @@ impl Client {
             .await
     }
 
+    /// Upload the pieces of a file that a client encrypted on its own
+    /// device, paid by `payer`, as [`Client::file_upload_with_payer`]
+    /// uploads a file: the same checkpoint, carried state, quoting, payment
+    /// (root waves when the payer asks, the price ceiling, recovery of a
+    /// payment after a restart) and storing. The file, its data map and the
+    /// salt of its envelope never reach this client.
+    ///
+    /// `path` is a records body ([`write_records_body`](crate::data::write_records_body)):
+    /// the pieces one after another, each after its length. They are read
+    /// into the engine's spill one at a time.
+    ///
+    /// The upload is private. When `visibility` needs an envelope, the
+    /// envelope is built from `salted_hash` ([`ant_listings::salted_hash`] of
+    /// the salt and the data map's bytes, computed on the device) and the
+    /// choices in `visibility`, and stored after every piece. Its record in
+    /// [`EncryptedUploadResult::envelope`] is not revealed: it holds no data
+    /// map and no salt, and the device reveals it
+    /// ([`ant_listings::EnvelopeProof::with_reveal`]). With the same salt the
+    /// envelope is the same on every run, so an upload stopped before it
+    /// completed, or carried to another client
+    /// ([`UploadPayer::carried_state`]), stores and pays the same envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::InvalidData` before anything is read or paid if
+    /// `visibility` is readable, or if `salted_hash` is given when the
+    /// choices need no envelope or missing when they need one; and before
+    /// anything is paid if the body is malformed or a piece is exactly a data
+    /// map (see [`write_records_body`](crate::data::write_records_body)).
+    /// Otherwise as [`Client::file_upload_with_payer`].
+    pub async fn file_upload_encrypted_with_payer(
+        &self,
+        path: &Path,
+        salted_hash: Option<[u8; 32]>,
+        visibility: Visibility,
+        mode: PaymentMode,
+        payer: &dyn UploadPayer,
+        progress: Option<mpsc::Sender<UploadEvent>>,
+    ) -> Result<EncryptedUploadResult> {
+        let visibility = visibility.normalized();
+        let envelope = encrypted_upload_envelope(&visibility, salted_hash)?;
+        check_envelope_options(&visibility)?;
+        debug!(
+            "Records upload with mode {mode:?}, visibility {visibility:?}: {}",
+            path.display()
+        );
+        let body_size = std::fs::metadata(path)?.len();
+        check_disk_space_for_spill(body_size)?;
+        let spill = read_records_body_to_spill(path.to_path_buf()).await?;
+        self.file_upload_from_spill(spill, path, envelope, mode, progress, Some(payer), None)
+            .await
+    }
+
     /// Upload a file paid by the client's wallet, adding the paid proofs of
     /// a carried state for this upload's records.
     ///
@@ -4160,8 +4288,8 @@ impl Client {
     /// Upload a file through the upload engine, paid by `payer` or else by
     /// the client's wallet, starting from the `carried` state of the
     /// wallet's [`Client::file_upload_carried`] or the payer's
-    /// [`UploadPayer::carried_state`] if there is one.
-    #[allow(clippy::too_many_lines)]
+    /// [`UploadPayer::carried_state`] if there is one. The file is encrypted
+    /// into a spill here; the rest is [`Client::file_upload_from_spill`].
     async fn upload_file(
         &self,
         path: &Path,
@@ -4187,7 +4315,7 @@ impl Client {
         let (mut spill, data_map, sha256) =
             self.encrypt_file_to_spill(path, progress.as_ref()).await?;
 
-        let mut data_map_address = match visibility {
+        let data_map_address = match visibility {
             Visibility::Public => {
                 let (address, serialized) =
                     crate::client_engine::files::public_map_record(&data_map)
@@ -4202,7 +4330,54 @@ impl Client {
             }
             Visibility::Private | Visibility::Envelope(_) => None,
         };
+        let envelope = visibility
+            .envelope_options()
+            .map(|options| (options, EnvelopeFrom::DataMap(&data_map)));
+        let stored = self
+            .file_upload_from_spill(spill, path, envelope, mode, progress, payer, carried)
+            .await?;
+        // A readable envelope's address is the file's.
+        let data_map_address = data_map_address.or_else(|| {
+            let envelope = stored.envelope.as_ref()?;
+            envelope.readable().then(|| envelope.address())
+        });
+        Ok(FileUploadResult {
+            data_map,
+            sha256,
+            chunks_stored: stored.chunks_stored,
+            chunks_failed: 0,
+            total_chunks: stored.total_chunks,
+            payment_mode_used: stored.payment_mode_used,
+            storage_cost_atto: stored.storage_cost_atto,
+            gas_cost_wei: stored.gas_cost_wei,
+            data_map_address,
+            chunk_attempts_total: stored.chunk_attempts_total,
+            store_durations_ms: stored.store_durations_ms,
+            retries_histogram: stored.retries_histogram,
+            envelope: stored.envelope,
+            carried: stored.carried,
+        })
+    }
 
+    /// The half of an engine upload that every file upload shares, from a
+    /// spill holding the upload's content records: a file encrypted here
+    /// ([`Client::upload_file`]) or pieces encrypted on another device
+    /// ([`Client::file_upload_encrypted_with_payer`]). It opens the upload's
+    /// checkpoint, takes a carried state, builds the envelope the choices in
+    /// `envelope_from` need and stores it after every content record, pays
+    /// through `payer` or else the client's wallet, stores, and builds the
+    /// envelope's record.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn file_upload_from_spill(
+        &self,
+        mut spill: ChunkSpill,
+        path: &Path,
+        envelope_from: Option<(&EnvelopeOptions, EnvelopeFrom<'_>)>,
+        mode: PaymentMode,
+        progress: Option<mpsc::Sender<UploadEvent>>,
+        payer: Option<&dyn UploadPayer>,
+        carried: Option<Vec<u8>>,
+    ) -> Result<EncryptedUploadResult> {
         let file_path_key = std::fs::canonicalize(path)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| path.display().to_string());
@@ -4226,9 +4401,8 @@ impl Client {
                 (wallet.network(), wallet.address().as_slice().to_vec())
             }
         };
-        let envelope_scope = visibility
-            .envelope_options()
-            .map(|options| envelope_checkpoint_scope(options, &payer_scope));
+        let envelope_scope =
+            envelope_from.map(|(options, _)| envelope_checkpoint_scope(options, &payer_scope));
         let (checkpoint_files, _lock, saved) = open_upload_checkpoint(
             network,
             &records,
@@ -4244,18 +4418,22 @@ impl Client {
             Some(_) => Some(lock_carried(network, &records).await?),
             None => None,
         };
-        let mut envelope = match &visibility {
-            Visibility::Envelope(options) => {
-                let salt = if options.readable {
-                    None
-                } else {
-                    Some(upload_salt(checkpoint_files.path())?)
+        let mut envelope = match envelope_from {
+            Some((options, from)) => {
+                let (envelope, serialized) = match from {
+                    EnvelopeFrom::DataMap(data_map) => {
+                        let salt = if options.readable {
+                            None
+                        } else {
+                            Some(upload_salt(checkpoint_files.path())?)
+                        };
+                        build_upload_envelope(options, data_map, salt)?
+                    }
+                    EnvelopeFrom::SaltedHash(salted_hash) => {
+                        upload_envelope(options.withheld_envelope(salted_hash), None)?
+                    }
                 };
-                let (envelope, serialized) = build_upload_envelope(options, &data_map, salt)?;
                 spill.push(&serialized)?;
-                if options.readable {
-                    data_map_address = Some(envelope.address());
-                }
                 let record = super::super::upload::UploadRecord {
                     address: envelope.address(),
                     size: serialized.len() as u64,
@@ -4263,14 +4441,17 @@ impl Client {
                 };
                 Some((envelope, record))
             }
+            None => None,
+        };
+        // The data map a private envelope's record reveals with the salt:
+        // only one this client encrypted the file to.
+        let revealed = match envelope_from {
+            Some((_, EnvelopeFrom::DataMap(data_map))) => Some(data_map),
             _ => None,
         };
 
         let chunk_count = spill.len();
-        info!(
-            "Encrypted {} into {chunk_count} chunks (spilled to disk)",
-            path.display()
-        );
+        info!("{chunk_count} chunks of {} spilled to disk", path.display());
         if let Some(ref tx) = progress {
             let _ = tx
                 .send(UploadEvent::Encrypted {
@@ -4391,7 +4572,7 @@ impl Client {
                 None => {
                     self.complete_upload_envelope(
                         envelope,
-                        &data_map,
+                        revealed,
                         proof.as_deref(),
                         Some(network),
                     )
@@ -4406,16 +4587,12 @@ impl Client {
         );
         crate::data::client::cached_single::try_delete_for_file(&file_path_key);
         crate::data::client::cached_merkle::try_delete_for_file(&file_path_key);
-        Ok(FileUploadResult {
-            data_map,
-            sha256,
+        Ok(EncryptedUploadResult {
             chunks_stored: result.addresses.len(),
-            chunks_failed: 0,
             total_chunks: chunk_count,
             payment_mode_used: result.mode,
             storage_cost_atto: result.amount.to_string(),
             gas_cost_wei: result.gas,
-            data_map_address,
             chunk_attempts_total: result.stats.chunk_attempts_total,
             store_durations_ms: result.stats.store_durations_ms,
             retries_histogram: result.stats.retries_histogram,
@@ -6535,6 +6712,19 @@ mod send_assertions {
         _assert_send(&fut);
     }
 
+    #[allow(dead_code)]
+    async fn _file_upload_encrypted_with_payer_is_send(client: &Client, payer: &dyn UploadPayer) {
+        let fut = client.file_upload_encrypted_with_payer(
+            Path::new("/dev/null"),
+            None,
+            Visibility::Private,
+            PaymentMode::Single,
+            payer,
+            None,
+        );
+        _assert_send(&fut);
+    }
+
     #[allow(
         dead_code,
         unreachable_code,
@@ -7322,5 +7512,100 @@ mod payer_tests {
             .await
             .unwrap();
         assert_eq!(payer.0.lock().unwrap().len(), 2);
+    }
+
+    /// An upload of the records body at `path`, through a payer that
+    /// refuses to pay.
+    async fn upload(
+        client: &Client,
+        path: &Path,
+        salted_hash: Option<[u8; 32]>,
+        visibility: Visibility,
+    ) -> Result<EncryptedUploadResult> {
+        client
+            .file_upload_encrypted_with_payer(
+                path,
+                salted_hash,
+                visibility,
+                PaymentMode::Single,
+                &RefusingPayer,
+                None,
+            )
+            .await
+    }
+
+    fn invalid(result: Result<EncryptedUploadResult>) -> String {
+        match result {
+            Err(Error::InvalidData(message)) => message,
+            other => panic!("expected InvalidData, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    /// What an upload of pieces encrypted on another device refuses, and
+    /// when: readable choices, and a salted hash given without an envelope
+    /// or missing with one, before the body is read (the path here doesn't
+    /// exist); a malformed body and a piece that is exactly a data map before
+    /// anything is quoted or paid. A body it takes is read into the spill
+    /// and goes on to payment, which this client, with no EVM network,
+    /// can't make.
+    #[tokio::test]
+    async fn an_upload_of_pieces_encrypted_elsewhere_refuses_what_it_cannot_store() {
+        use crate::data::client::records_body::write_records_body;
+        let node = crate::data::Network::unstarted(&[], true, false)
+            .await
+            .unwrap();
+        let client = Client::from_node(std::sync::Arc::clone(node.node()), Default::default());
+        let (map, chunks) = self_encryption::encrypt(Bytes::from(vec![6u8; 5_000])).unwrap();
+        let map_bytes = ant_listings::encode_data_map(&map).unwrap();
+        let hash = Some(ant_listings::salted_hash(&[9; 32], &map_bytes));
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.body");
+        let private = Visibility::default();
+        let no_envelope = EnvelopeOptions::private()
+            .hiding(ant_listings::PaymentField::ALL)
+            .into_visibility();
+        assert_eq!(no_envelope, Visibility::Private);
+
+        for readable in [
+            Visibility::Public,
+            EnvelopeOptions::unlisted().into_visibility(),
+            EnvelopeOptions::listed().into_visibility(),
+        ] {
+            for given in [None, hash] {
+                let refused = invalid(upload(&client, &missing, given, readable.clone()).await);
+                assert!(refused.contains("can't be readable"), "{refused}");
+            }
+        }
+        let refused = invalid(upload(&client, &missing, hash, no_envelope.clone()).await);
+        assert!(refused.contains("store no envelope"), "{refused}");
+        let refused = invalid(upload(&client, &missing, None, private.clone()).await);
+        assert!(refused.contains("give the salted hash"), "{refused}");
+
+        // The body: a malformed one, and one holding the data map.
+        let body = dir.path().join("pieces.body");
+        let mut pieces = Vec::new();
+        write_records_body(&mut pieces, chunks.iter().map(|chunk| &chunk.content)).unwrap();
+        std::fs::write(&body, &pieces[..pieces.len() - 1]).unwrap();
+        let refused = invalid(upload(&client, &body, hash, private.clone()).await);
+        assert!(refused.contains("records body is malformed"), "{refused}");
+        let mut with_map = pieces.clone();
+        with_map.extend_from_slice(&u32::try_from(map_bytes.len()).unwrap().to_be_bytes());
+        with_map.extend_from_slice(&map_bytes);
+        std::fs::write(&body, &with_map).unwrap();
+        for (given, visibility) in [(hash, private.clone()), (None, no_envelope.clone())] {
+            let refused = invalid(upload(&client, &body, given, visibility).await);
+            assert!(refused.contains("exactly a data map"), "{refused}");
+        }
+
+        // A body it takes goes on to payment.
+        std::fs::write(&body, &pieces).unwrap();
+        for (given, visibility) in [(hash, private), (None, no_envelope)] {
+            let stopped = upload(&client, &body, given, visibility).await;
+            assert!(
+                matches!(&stopped, Err(Error::Payment(reason)) if reason.contains("EVM network")),
+                "{:?}",
+                stopped.map(|_| ())
+            );
+        }
     }
 }

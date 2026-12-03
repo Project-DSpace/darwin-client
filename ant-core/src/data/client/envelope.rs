@@ -245,6 +245,30 @@ impl EnvelopeOptions {
         }
     }
 
+    /// Build the private envelope for a data map this client doesn't hold,
+    /// from its salted hash: [`ant_listings::salted_hash`] of the salt and
+    /// the data map's bytes as [`ant_listings::encode_data_map`] gives them,
+    /// computed where the file was encrypted. It is the envelope
+    /// [`Self::envelope`] builds from that data map and salt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvelopeError::InvalidDataMap`] for readable choices, whose
+    /// envelope carries the data map itself, and an error if the metadata
+    /// breaks a format rule.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn withheld_envelope(
+        &self,
+        salted_hash: [u8; ant_listings::SALTED_HASH_LEN],
+    ) -> Result<Envelope, EnvelopeError> {
+        if self.readable {
+            return Err(EnvelopeError::InvalidDataMap(
+                "missing: a readable envelope carries the data map".into(),
+            ));
+        }
+        Envelope::withheld_hash(salted_hash, self.metadata.clone(), self.shown, self.in_index)
+    }
+
     /// What identifies these choices apart from the salt, so an interrupted
     /// upload resumes with the same envelope.
     #[cfg(feature = "native")]
@@ -420,12 +444,17 @@ pub struct UploadEnvelope {
     /// The envelope, as stored.
     pub envelope: Envelope,
     /// The salt of a private envelope's salted hash. Keep it with the data
-    /// map: revealing both proves which file the envelope is for.
+    /// map: revealing both proves which file the envelope is for. `None` for
+    /// a private envelope built from a salted hash computed on another
+    /// device, which keeps the salt.
     pub salt: Option<Salt>,
     /// The record proving the envelope's payment: the envelope, its
-    /// payment's tx hash and paid quote, and for a private envelope the data
-    /// map and salt. `None` when this upload didn't pay for the envelope
-    /// (`proof_problem` says why).
+    /// payment's tx hash and paid quote, and for a private envelope whose
+    /// salt is in `salt` the data map and salt. A private envelope
+    /// without a salt here gets its record unrevealed: the device that holds
+    /// the data map and salt adds them ([`EnvelopeProof::with_reveal`]).
+    /// `None` when this upload didn't pay for the envelope (`proof_problem`
+    /// says why).
     pub proof: Option<EnvelopeProof>,
     /// Whether `proof` was checked against the chain. It is built from the
     /// payment proof sent to the nodes either way; `proof_problem` says why a
@@ -542,13 +571,14 @@ const NO_EVM_NETWORK: &str = "no EVM network configured (with_evm_network or wit
 impl super::Client {
     /// Fill in `envelope`'s proof record from the payment proof sent with its
     /// PUT (`proof_bytes`; `None` if this upload didn't pay for it), checked
-    /// on `network`'s chain ([`complete_upload_envelope`]). Without a network
-    /// the record is built unchecked. Never fails: the upload is paid and
-    /// stored by now.
+    /// on `network`'s chain ([`complete_upload_envelope`]), revealed with
+    /// `data_map` when the envelope's salt is here. Without a network the
+    /// record is built unchecked. Never fails: the upload is paid and stored
+    /// by now.
     pub(crate) async fn complete_upload_envelope(
         &self,
         envelope: &mut UploadEnvelope,
-        data_map: &DataMap,
+        data_map: Option<&DataMap>,
         proof_bytes: Option<&[u8]>,
         network: Option<&ant_protocol::evm::Network>,
     ) {
@@ -625,10 +655,16 @@ impl super::Client {
 /// checked with [`ant_listings::check_proof`]. If the chain can't be read (or
 /// `chain` is `None`), the record is built from the payment proof alone and
 /// marked unchecked: its paid quote is the one the single-node rule pays.
+///
+/// The envelope's salt alone decides the reveal: a private envelope whose
+/// salt is in `UploadEnvelope::salt` gets a record revealing `data_map`
+/// and the salt; any other gets its record unrevealed, among them a private
+/// envelope built from a salted hash computed on another device, which holds
+/// the data map and the salt and reveals them itself.
 #[cfg(feature = "native")]
 pub(crate) async fn complete_upload_envelope(
     envelope: &mut UploadEnvelope,
-    data_map: &DataMap,
+    data_map: Option<&DataMap>,
     proof_bytes: Option<&[u8]>,
     chain: Option<&super::listings::ListingChain>,
 ) {
@@ -642,13 +678,12 @@ pub(crate) async fn complete_upload_envelope(
     };
     let salt = envelope.salt;
     let reveal = |record: EnvelopeProof| -> Result<EnvelopeProof, String> {
-        match salt {
-            Some(salt) => {
-                let bytes = ant_listings::encode_data_map(data_map).map_err(|e| e.to_string())?;
-                record.with_reveal(bytes, salt).map_err(|e| e.to_string())
-            }
-            None => Ok(record),
-        }
+        let Some(salt) = salt else {
+            return Ok(record);
+        };
+        let data_map = data_map.ok_or("the data map to reveal with the salt is missing")?;
+        let bytes = ant_listings::encode_data_map(data_map).map_err(|e| e.to_string())?;
+        record.with_reveal(bytes, salt).map_err(|e| e.to_string())
     };
     let ProvenPayment {
         quotes,
@@ -1221,7 +1256,7 @@ mod tests {
             let chain = reader(serve(std::sync::Arc::new(std::sync::Mutex::new(chain))).await);
             complete_upload_envelope(
                 &mut paid.upload,
-                &map,
+                Some(&map),
                 Some(&paid.proof_bytes),
                 Some(&chain),
             )
@@ -1322,7 +1357,12 @@ mod tests {
         assert_eq!(naming.root_vault(), Some(ROOT));
         let mut upload = UploadEnvelope::new(paid.upload.envelope.clone(), paid.upload.salt);
         naming
-            .complete_upload_envelope(&mut upload, &map, Some(&paid.proof_bytes), Some(&devnet))
+            .complete_upload_envelope(
+                &mut upload,
+                Some(&map),
+                Some(&paid.proof_bytes),
+                Some(&devnet),
+            )
             .await;
         assert!(upload.proof_checked, "{:?}", upload.proof_problem);
         assert_eq!(upload.proof_problem, None);
@@ -1348,7 +1388,12 @@ mod tests {
         assert_eq!(unnamed.root_vault(), None);
         let mut upload = UploadEnvelope::new(paid.upload.envelope.clone(), paid.upload.salt);
         unnamed
-            .complete_upload_envelope(&mut upload, &map, Some(&paid.proof_bytes), Some(&devnet))
+            .complete_upload_envelope(
+                &mut upload,
+                Some(&map),
+                Some(&paid.proof_bytes),
+                Some(&devnet),
+            )
             .await;
         assert!(!upload.proof_checked);
         assert!(upload
@@ -1361,7 +1406,7 @@ mod tests {
     async fn without_the_chain_the_record_is_built_unchecked() {
         let map = data_map();
         let mut paid = paid_envelope(&map, &EnvelopeOptions::private());
-        complete_upload_envelope(&mut paid.upload, &map, Some(&paid.proof_bytes), None).await;
+        complete_upload_envelope(&mut paid.upload, Some(&map), Some(&paid.proof_bytes), None).await;
         assert!(!paid.upload.proof_checked);
         assert!(paid.upload.proof_problem.is_some());
         let record = paid.upload.proof.clone().expect("record");
@@ -1384,7 +1429,7 @@ mod tests {
         let mut paid = paid_envelope(&map, &EnvelopeOptions::unlisted());
         complete_upload_envelope(
             &mut paid.upload,
-            &map,
+            Some(&map),
             Some(&paid.proof_bytes),
             Some(&unreachable),
         )
@@ -1408,7 +1453,7 @@ mod tests {
         let chain = reader(serve(std::sync::Arc::new(std::sync::Mutex::new(chain))).await);
         complete_upload_envelope(
             &mut paid.upload,
-            &map,
+            Some(&map),
             Some(&paid.proof_bytes),
             Some(&chain),
         )
@@ -1446,11 +1491,76 @@ mod tests {
             .is_some_and(|problem| problem.starts_with("not checked against the chain: ")));
     }
 
+    /// A private envelope built from a salted hash computed on another
+    /// device has no salt here, so its record comes back unrevealed: it
+    /// checks out from the chain without the file, and the device revealing
+    /// its data map and salt gets, byte for byte, the record an upload that
+    /// holds them builds from the same payment.
+    #[tokio::test]
+    async fn an_envelope_from_a_salted_hash_gets_its_record_unrevealed() {
+        use super::super::listings::test_chain::{reader, serve, MockChain};
+        let map = data_map();
+        let map_bytes = ant_listings::encode_data_map(&map).unwrap();
+        let options = EnvelopeOptions::private().with_metadata(metadata());
+        let mut paid = paid_envelope(&map, &options);
+        let salt = paid.upload.salt.expect("a private envelope's salt");
+        let from_hash = options
+            .withheld_envelope(ant_listings::salted_hash(&salt, &map_bytes))
+            .unwrap();
+        assert_eq!(from_hash.address(), paid.upload.address());
+        let mut chain = MockChain::with_blocks(200, 1_800_000_000);
+        chain.add_receipt(receipt(&paid));
+        let chain = reader(serve(std::sync::Arc::new(std::sync::Mutex::new(chain))).await);
+
+        let mut unrevealed = UploadEnvelope::new(from_hash, None);
+        complete_upload_envelope(
+            &mut unrevealed,
+            None,
+            Some(&paid.proof_bytes),
+            Some(&chain),
+        )
+        .await;
+        assert!(unrevealed.proof_checked, "{:?}", unrevealed.proof_problem);
+        let record = unrevealed.proof.clone().expect("record");
+        assert_eq!(record.data_map, None);
+        assert_eq!(record.salt, None);
+        let proven = chain.check_proof(&record).await.unwrap();
+        assert!(proven.data_map.is_none());
+        assert!(proof_data_map(&record).is_err());
+
+        complete_upload_envelope(
+            &mut paid.upload,
+            Some(&map),
+            Some(&paid.proof_bytes),
+            Some(&chain),
+        )
+        .await;
+        let revealed = record.with_reveal(map_bytes, salt).unwrap();
+        assert_eq!(Some(&revealed), paid.upload.proof.as_ref());
+        assert_eq!(
+            revealed.to_bytes().unwrap(),
+            paid.upload.proof.clone().unwrap().to_bytes().unwrap()
+        );
+        assert!(proof_data_map(&revealed).unwrap() == map);
+
+        // Readable choices carry the data map: no envelope from a hash.
+        assert!(EnvelopeOptions::unlisted().withheld_envelope([1; 32]).is_err());
+        // A salt without its data map builds no record, and says so.
+        let mut lone = paid_envelope(&map, &options);
+        complete_upload_envelope(&mut lone.upload, None, Some(&lone.proof_bytes), None).await;
+        assert!(lone.upload.proof.is_none());
+        assert!(lone
+            .upload
+            .proof_problem
+            .as_deref()
+            .is_some_and(|problem| problem.contains("data map to reveal")));
+    }
+
     #[tokio::test]
     async fn an_envelope_this_upload_did_not_pay_for_has_no_record() {
         let map = data_map();
         let mut paid = paid_envelope(&map, &EnvelopeOptions::unlisted());
-        complete_upload_envelope(&mut paid.upload, &map, None, None).await;
+        complete_upload_envelope(&mut paid.upload, Some(&map), None, None).await;
         assert!(paid.upload.proof.is_none());
         assert!(paid
             .upload
@@ -1458,7 +1568,7 @@ mod tests {
             .as_deref()
             .is_some_and(|problem| problem.contains("already stored")));
         let mut paid = paid_envelope(&map, &EnvelopeOptions::unlisted());
-        complete_upload_envelope(&mut paid.upload, &map, Some(b"garbage"), None).await;
+        complete_upload_envelope(&mut paid.upload, Some(&map), Some(b"garbage"), None).await;
         assert!(paid.upload.proof.is_none());
         assert!(paid.upload.proof_problem.is_some());
     }

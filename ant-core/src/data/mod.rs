@@ -71,11 +71,13 @@ pub use client::file::{
     UploadPayer, WaveFinalizeResume,
 };
 pub use client::file::{
-    CarriedOutcome, CostEstimateConfidence, DownloadEvent, FileChunkPeerReport,
-    FileChunkPeerReportPeer, FileChunkPeerStatus, FileChunkPeerSweepReport,
+    CarriedOutcome, CostEstimateConfidence, DownloadEvent, EncryptedUploadResult,
+    FileChunkPeerReport, FileChunkPeerReportPeer, FileChunkPeerStatus, FileChunkPeerSweepReport,
     FileDownloadWithPeerReport, FileUploadResult, UploadCostEstimate, UploadEvent, Visibility,
     CARRIED_STATE_REFUSED,
 };
+#[cfg(feature = "native")]
+pub use client::records_body::write_records_body;
 pub use client::merkle::{
     finalize_merkle_batch, MerkleBatchPaymentResult, PaymentMode, PreparedMerkleBatch,
     BATCH_PAYMENTS_REFUSED, DEFAULT_MERKLE_THRESHOLD,

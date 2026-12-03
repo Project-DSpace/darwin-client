@@ -22,7 +22,11 @@
 //! vault; the envelope's record names the transaction that recorded the
 //! wave. Interrupted after paying the wave, the upload reconciles it on the
 //! next attempt without paying it again. A root request paid at the
-//! per-quote vault is stored with single-node proofs.
+//! per-quote vault is stored with single-node proofs. The pieces of a file
+//! encrypted on another device, sent through such a payer with the salted
+//! hash of its data map, are stored with the private envelope a private
+//! upload of the file stores, and its record, revealed on the device, is
+//! that upload's.
 //!
 //! The amount checks are in the four cases of single records (a wave, a wave
 //! of one, a record paying the per-quote vault, a mixed wave): every payment
@@ -39,15 +43,15 @@
 use crate::support::runner::Case;
 use crate::support::{MiniTestnet, CLIENT_NODE, ROOT_UNAWARE_NODES};
 use ant_core::ant_listings::{
-    Envelope, Metadata, PaymentError, ProofError, RootVault, Salt, ShownFields,
-    DATA_PAYMENT_MADE_TOPIC,
+    encode_data_map, salted_hash, self_encryption, Envelope, EnvelopeProof, Metadata, PaymentError,
+    ProofError, RootVault, Salt, ShownFields, DATA_PAYMENT_MADE_TOPIC,
 };
 use ant_core::data::client::upload::{MerkleUploadPayment, UploadPayment};
 use ant_core::data::{
     compute_address, file_data_map, forget_upload_record, ml_dsa_65, paid_quote_hash,
-    proof_data_map, ChunkPaymentPlan, DataMap, Error, ExternalPaymentInfo, ListingChain,
-    PaymentMode, Pointer, PointerTarget, PointerTargetKind, PreparedMerkleBatch, UploadEvent,
-    UploadPayer, Visibility,
+    proof_data_map, write_records_body, ChunkPaymentPlan, DataMap, Error, ExternalPaymentInfo,
+    ListingChain, PaymentMode, Pointer, PointerTarget, PointerTargetKind, PreparedMerkleBatch,
+    UploadEvent, UploadPayer, Visibility,
 };
 use ant_node::payment::pricing::quote_price_at;
 use ant_protocol::evm::{Address, Amount, QuoteHash, RewardsAddress, TxHash};
@@ -98,6 +102,10 @@ pub fn cases() -> Vec<Case> {
         Case::on_network(
             "root_payment::a_root_request_paid_at_the_per_quote_vault_stores_with_single_node_proofs",
             a_root_request_paid_at_the_per_quote_vault_stores_with_single_node_proofs,
+        ),
+        Case::on_network(
+            "root_payment::pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_private_upload",
+            pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_private_upload,
         ),
     ]
 }
@@ -1187,4 +1195,128 @@ async fn a_root_request_paid_at_the_per_quote_vault_stores_with_single_node_proo
         "each record and the envelope paid through the per-quote vault"
     );
     check_upload(&testnet, &per_quote_reader, &file, &map, address, &result).await;
+}
+
+/// The pieces of a file encrypted on another device, sent as a records body
+/// through a payer that asks for root waves, as a gateway takes them
+/// (`Client::file_upload_encrypted_with_payer`), with the salted hash of the
+/// file's data map under a salt the device chose: every piece is stored and
+/// reads back, and the private envelope, the one a private upload of the file
+/// with that salt stores, is paid in the wave and stored after them. Its
+/// record names the transaction that recorded the wave and checks out
+/// without revealing the file. Revealed with the data map and the salt, it
+/// is byte for byte the record a private upload of the file with that salt
+/// builds from the same payment, and the file reads back from it. That record
+/// is built here, not by a second upload, which would find the envelope
+/// stored and pay nothing for it.
+async fn pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_private_upload(
+    testnet: Arc<MiniTestnet>,
+) {
+    let client = gateway_client(&testnet);
+    let vault = testnet.root_vault();
+    let reader =
+        ListingChain::new_with_root_vault(testnet.evm_network(), Some(vault)).expect("a reader");
+    let payer = RootPayer::new(&testnet, "root payer: pieces encrypted elsewhere");
+    let (file, map, roots) = root_file_with(&testnet, 0, 800_000).await;
+
+    // On the device: the file's pieces, its data map's bytes, a salt and the
+    // salted hash.
+    let content = Bytes::from(std::fs::read(file.path()).expect("read the file"));
+    let (encrypted, pieces) = self_encryption::encrypt(content).expect("encrypt the file");
+    assert!(encrypted == map, "the data map an upload of the file computes");
+    let pieces = pieces
+        .into_iter()
+        .map(|piece| piece.content)
+        .collect::<Vec<_>>();
+    assert_eq!(pieces.len(), map.infos().len());
+    let map_bytes = encode_data_map(&map).expect("the data map's bytes");
+    let (salt, address) = root_salt(&testnet, &map);
+    let mut body = NamedTempFile::new().expect("a temp file");
+    write_records_body(&mut body, &pieces).expect("write the records body");
+
+    let waves = logs(&testnet, vault, ROOT_PAID).await.len();
+    let result = client
+        .file_upload_encrypted_with_payer(
+            body.path(),
+            Some(salted_hash(&salt, &map_bytes)),
+            Visibility::default(),
+            PaymentMode::Single,
+            &payer,
+            None,
+        )
+        .await
+        .expect("an upload of the pieces through the payer");
+    assert_eq!(payer.asked_root.load(Ordering::SeqCst), 1);
+    assert_eq!(payer.sent_root.load(Ordering::SeqCst), 1);
+    assert_eq!(result.total_chunks, pieces.len() + 1, "and its envelope");
+    assert_eq!(result.chunks_stored, result.total_chunks);
+    let after = logs(&testnet, vault, ROOT_PAID).await;
+    assert_eq!(after.len(), waves + 1, "one wave: {}", after.len() - waves);
+    let wave = after.last().expect("the wave's log");
+    let leaves = alloy::primitives::U256::from_be_slice(&wave.data().data[32..64]);
+    assert_eq!(
+        leaves,
+        alloy::primitives::U256::from(roots + 1),
+        "the envelope and the pieces paying the root vault are its leaves"
+    );
+    let recording = wave.transaction_hash.expect("the wave's transaction").0;
+
+    let envelope = result.envelope.clone().expect("an envelope");
+    forget_upload_record(&envelope.address()).expect("forget the kept record");
+    assert_eq!(
+        envelope.address(),
+        address,
+        "the envelope a private upload of the file with this salt stores"
+    );
+    assert_eq!(envelope.salt, None, "the salt stays on the device");
+    assert_eq!(envelope.proof_problem, None, "the record has no problem");
+    assert!(envelope.proof_checked);
+    let record = envelope.proof.clone().expect("a record");
+    assert_eq!(record.data_map, None, "the record holds no data map");
+    assert_eq!(record.salt, None, "the record holds no salt");
+    assert_eq!(
+        record.tx_hash, recording,
+        "the record names the transaction that recorded the wave"
+    );
+    let proven = reader
+        .check_proof(&record)
+        .await
+        .expect("the record checks out without the file");
+    assert!(proven.data_map.is_none());
+
+    // Every piece is stored, and the envelope.
+    let mut stored = pieces.clone();
+    stored.push(Bytes::from(envelope.envelope.to_bytes()));
+    reads_back(&testnet.client(), &stored).await;
+
+    // Revealed on the device, the record is a private upload's.
+    let revealed = record
+        .with_reveal(map_bytes.clone(), salt)
+        .expect("the device reveals the record");
+    let private = Envelope::withheld(&map, &salt, Metadata::default(), ShownFields::ALL, false)
+        .expect("the private envelope");
+    let private_record = EnvelopeProof::from_payment(&private, &proven.payment)
+        .and_then(|record| record.with_reveal(map_bytes, salt))
+        .expect("a private upload's record");
+    assert_eq!(
+        revealed.to_bytes().expect("the revealed record's bytes"),
+        private_record.to_bytes().expect("a private upload's record's bytes")
+    );
+    reader
+        .check_proof(&revealed)
+        .await
+        .expect("the revealed record checks out");
+    let revealed_map = proof_data_map(&revealed).expect("the revealed data map");
+    assert!(revealed_map == map);
+    let output = TempDir::new().expect("a temp folder");
+    let path = output.path().join("encrypted-elsewhere.bin");
+    testnet
+        .client()
+        .file_download(&revealed_map, &path)
+        .await
+        .expect("download");
+    assert_eq!(
+        std::fs::read(&path).expect("read the download"),
+        std::fs::read(file.path()).expect("read the file")
+    );
 }

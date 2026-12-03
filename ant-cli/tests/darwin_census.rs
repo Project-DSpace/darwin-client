@@ -204,6 +204,17 @@ const CARRIED_DECODE: &str = "Decodes an upload checkpoint this client wrote, or
     state given to an upload; every quote and proof is checked (validated) before use, a carried \
     main file without its proofs is refused, and a carried state is refused whole on any \
     failure.";
+const SPILL_UPLOAD: &str = "A file encrypted into the engine's spill goes on through the one \
+    upload half every file upload shares (file_upload_from_spill): the checkpoint, a carried \
+    state, the envelope chosen (private by default, all five payment fields shown) stored after \
+    every content record, payment per chunk through the upload coordinator, which reads paid \
+    quotes back and keeps to the price ceiling.";
+const ENCRYPTED_ELSEWHERE: &str = "Pieces a client encrypted on its own device, read from a \
+    records body into the spill, refusing any piece that is exactly a data map; private only, \
+    its envelope built from the device's salted hash and stored after every piece, the record \
+    left unrevealed. Paid by the outside payer through the same shared upload half as every \
+    file upload: per chunk, root waves only when the payer asks, the price ceiling, carried \
+    state and payment recovery.";
 const PER_CHUNK: &str = "Per-chunk payment in the network's token through the client's \
     chain-bound wallet; paid quotes are read back from the vault and occupied ones quoted again.";
 const JOURNALED: &str = "Per-chunk payment in the network's token through the client's \
@@ -258,6 +269,10 @@ const VISIBILITY: &str = "Maps the chosen visibility (an envelope, or the raw Pr
     Public of the library's building blocks) to what is stored; the defaults stay envelopes.";
 const CLI_VISIBILITY: &str = "darwin's upload flags made into an envelope choice: private by \
     default with all five payment fields shown.";
+const ENCRYPTED_VISIBILITY: &str = "An upload of pieces encrypted on another device is refused \
+    when readable (Public, or a readable envelope): this client never holds the data map. A \
+    private envelope, built from the device's salted hash, or Private stays as chosen; the \
+    salted hash is refused where the choices need no envelope and required where they need one.";
 const SHOWN_NONE: &str = "Compares with no payment field shown: fields are hidden only when \
     asked (--hide), and what the listing then shows is said.";
 const MERKLE_MODE: &str = "Upstream's merkle mode in the library and cost estimate; no darwin \
@@ -329,6 +344,9 @@ const DEVNET_CLIENT: &str = "LocalDevnet (the devnet feature: tests and local de
     folder.";
 
 const NOT_A_MAP: &str = "Decodes a quote, proof, peer record or receipt, not a data map.";
+const PIECE_CHECK: &str = "Tries a piece of a records body, at most one piece of \
+    MAX_CHUNK_SIZE, as a data map only to refuse it when it is exactly one (it decodes, passes \
+    the listings format's checks and encodes back to the same bytes); the map is never used.";
 
 const STORE_SITES: &[Site] = &[
     (
@@ -719,20 +737,34 @@ const STORE_SITES: &[Site] = &[
     (
         "ant-core/src/data/client/file/native.rs",
         "Client::upload_file",
+        "file_upload_from_spill",
+        1,
+        SPILL_UPLOAD,
+    ),
+    (
+        "ant-core/src/data/client/file/native.rs",
+        "Client::file_upload_encrypted_with_payer",
+        "file_upload_from_spill",
+        1,
+        ENCRYPTED_ELSEWHERE,
+    ),
+    (
+        "ant-core/src/data/client/file/native.rs",
+        "Client::file_upload_from_spill",
         "carried_state",
         1,
         CARRIED,
     ),
     (
         "ant-core/src/data/client/file/native.rs",
-        "Client::upload_file",
+        "Client::file_upload_from_spill",
         "state_saved",
         1,
         CARRIED_OUT,
     ),
     (
         "ant-core/src/data/client/file/native.rs",
-        "Client::upload_file",
+        "Client::file_upload_from_spill",
         "upload_records",
         1,
         PER_CHUNK,
@@ -746,7 +778,7 @@ const STORE_SITES: &[Site] = &[
     ),
     (
         "ant-core/src/data/client/file/native.rs",
-        "Client::upload_file",
+        "Client::file_upload_from_spill",
         "upload_records_then",
         1,
         PER_CHUNK,
@@ -1197,10 +1229,24 @@ const CHOICE_SITES: &[Site] = &[
     ),
     (
         "ant-core/src/data/client/file/native.rs",
-        "Client::upload_file",
+        "Client::file_upload_from_spill",
         "pays_root_waves",
         1,
         CARRIED_ROOT,
+    ),
+    (
+        "ant-core/src/data/client/file/native.rs",
+        "encrypted_upload_envelope",
+        "Visibility::Private",
+        1,
+        ENCRYPTED_VISIBILITY,
+    ),
+    (
+        "ant-core/src/data/client/file/native.rs",
+        "encrypted_upload_envelope",
+        "Visibility::Public",
+        1,
+        ENCRYPTED_VISIBILITY,
     ),
     (
         "ant-core/src/data/client/file.rs",
@@ -2243,6 +2289,13 @@ const DECODE_SITES: &[Site] = &[
         "rmp_serde::from_slice",
         1,
         NOT_A_MAP,
+    ),
+    (
+        "ant-core/src/data/client/records_body.rs",
+        "is_data_map",
+        "rmp_serde::from_slice",
+        1,
+        PIECE_CHECK,
     ),
     (
         "ant-core/src/data/client/shared_wave.rs",

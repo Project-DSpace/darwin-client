@@ -286,6 +286,47 @@ pub struct FileUploadResult {
     pub carried: Option<CarriedOutcome>,
 }
 
+/// Result of an upload of pieces a client encrypted on its own device
+/// (`Client::file_upload_encrypted_with_payer`): what was stored and paid,
+/// and the envelope. It holds no data map and no hash of the plaintext: the
+/// client that encrypted the file keeps the data map, and the upload never
+/// sees the plaintext. The fields mean what the same fields of
+/// [`FileUploadResult`] mean.
+///
+/// Marked `#[non_exhaustive]` so adding a field later is not a breaking change
+/// for downstream consumers.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct EncryptedUploadResult {
+    /// Number of records stored on the network: the pieces and the
+    /// envelope, including those already stored.
+    pub chunks_stored: usize,
+    /// Total number of records in the upload: the distinct pieces of the
+    /// body and the envelope. On success this equals `chunks_stored`.
+    pub total_chunks: usize,
+    /// Which payment mode was actually used (not just requested).
+    pub payment_mode_used: PaymentMode,
+    /// Total storage cost paid in token units (atto). "0" if all records
+    /// already existed.
+    pub storage_cost_atto: String,
+    /// Total gas cost in wei. 0 if no on-chain transactions were made.
+    pub gas_cost_wei: u128,
+    /// Sum of record-store RPC attempts across the upload.
+    pub chunk_attempts_total: usize,
+    /// Per-record store wall-clock in ms.
+    pub store_durations_ms: Vec<u64>,
+    /// Count of stored records that succeeded on each retry round (index 0
+    /// = first attempt, 1 = first retry, etc.).
+    pub retries_histogram: [usize; 4],
+    /// The private envelope stored after every piece, with its record, when
+    /// the upload's choices need one. The record is not revealed: it holds
+    /// no data map and no salt, so it opens nothing. The client that holds
+    /// them reveals it (`ant_listings::EnvelopeProof::with_reveal`).
+    pub envelope: Option<UploadEnvelope>,
+    /// What the upload did with a carried state; None when none was given.
+    pub carried: Option<CarriedOutcome>,
+}
+
 /// The start of the error an upload gives when it refuses a carried state
 /// (`CarriedUploadOptions::state`, `UploadPayer::carried_state`): the
 /// error is `Error::InvalidData` with this, a colon and the reason. A
