@@ -482,6 +482,11 @@ impl ChunkSpill {
         Ok(())
     }
 
+    /// Whether a chunk at `address` is spilled already.
+    fn contains(&self, address: &[u8; 32]) -> bool {
+        self.seen.contains(address)
+    }
+
     /// Number of chunks stored.
     fn len(&self) -> usize {
         self.addresses.len()
@@ -1298,10 +1303,27 @@ fn unresolved_payment_amount(state: &crate::data::client::upload_state::UploadSt
 /// [`UploadPayer::checkpoint_scope`], or the wallet's address), so only the
 /// same payer resumes it, reusing its salt and the envelope's payment. The
 /// choices end where their msgpack ends, so the payer can simply follow.
-fn envelope_checkpoint_scope(options: &EnvelopeOptions, payer: &[u8]) -> Vec<u8> {
-    let mut scope = options.scope();
-    scope.extend_from_slice(payer);
-    scope
+///
+/// An envelope built from the `salted_hash` of a data map made on another
+/// device ([`EnvelopeFrom::SaltedHash`]) is named by it too: the scope is
+/// then the msgpack of the choices, the salted hash and the payer. Its first
+/// byte, an array's, has bit 7 set, which a flags byte, the first byte of
+/// the choices, never has ([`ant_listings::Flags::RESERVED`]). So an upload
+/// of pieces encrypted on another device never opens the checkpoint of an
+/// upload that encrypted the same file here, whose salt and payment are its
+/// own, and the device that sends the same salted hash again resumes its own.
+fn envelope_checkpoint_scope(
+    options: &EnvelopeOptions,
+    salted_hash: Option<&[u8; 32]>,
+    payer: &[u8],
+) -> Result<Vec<u8>> {
+    let Some(salted_hash) = salted_hash else {
+        let mut scope = options.scope();
+        scope.extend_from_slice(payer);
+        return Ok(scope);
+    };
+    rmp_serde::to_vec(&(options.scope(), salted_hash, payer))
+        .map_err(|e| Error::Serialization(e.to_string()))
 }
 
 /// What names an upload's checkpoint ([`open_upload_checkpoint`]): the
@@ -1829,6 +1851,16 @@ enum EnvelopeFrom<'a> {
     /// ([`ant_listings::salted_hash`]), which keeps the data map and the
     /// salt: the envelope is private, and its record reveals nothing.
     SaltedHash([u8; 32]),
+}
+
+impl EnvelopeFrom<'_> {
+    /// The salted hash the envelope is built from, if it is built from one.
+    fn salted_hash(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::DataMap(_) => None,
+            Self::SaltedHash(salted_hash) => Some(salted_hash),
+        }
+    }
 }
 
 /// An upload's envelope as built (`built`), with the salt of a private one
@@ -4401,8 +4433,11 @@ impl Client {
                 (wallet.network(), wallet.address().as_slice().to_vec())
             }
         };
-        let envelope_scope =
-            envelope_from.map(|(options, _)| envelope_checkpoint_scope(options, &payer_scope));
+        let envelope_scope = envelope_from
+            .map(|(options, from)| {
+                envelope_checkpoint_scope(options, from.salted_hash(), &payer_scope)
+            })
+            .transpose()?;
         let (checkpoint_files, _lock, saved) = open_upload_checkpoint(
             network,
             &records,
@@ -4433,6 +4468,17 @@ impl Client {
                         upload_envelope(options.withheld_envelope(salted_hash), None)?
                     }
                 };
+                // Only pieces sent from another device can hold it: the
+                // envelope is stored after every content record, never
+                // among them.
+                if spill.contains(&envelope.address()) {
+                    return Err(Error::InvalidData(
+                        "a piece of the records body is this upload's envelope, which the \
+                         upload builds from the salted hash and stores after every piece: \
+                         nothing is stored. Send only the encrypted pieces"
+                            .into(),
+                    ));
+                }
                 spill.push(&serialized)?;
                 let record = super::super::upload::UploadRecord {
                     address: envelope.address(),
@@ -6546,7 +6592,8 @@ mod tests {
         // A payer that names no one still never shares a wallet's.
         assert_ne!(scope(None, Some(b"")), scope(None, None));
         // An envelope's scope names its payer already: unchanged.
-        let envelope = envelope_checkpoint_scope(&EnvelopeOptions::private(), b"upload one");
+        let envelope =
+            envelope_checkpoint_scope(&EnvelopeOptions::private(), None, b"upload one").unwrap();
         assert_eq!(
             scope(Some(&envelope), Some(b"upload one")),
             rmp_serde::to_vec(&(&network, records.to_vec(), &envelope[..])).unwrap()
@@ -6560,16 +6607,37 @@ mod tests {
     #[test]
     fn an_envelope_checkpoint_belongs_to_its_payer() {
         let options = EnvelopeOptions::private();
-        let one = envelope_checkpoint_scope(&options, b"agent one");
-        assert_eq!(one, envelope_checkpoint_scope(&options, b"agent one"));
-        assert_ne!(one, envelope_checkpoint_scope(&options, b"agent two"));
-        assert_ne!(one, envelope_checkpoint_scope(&options, b""));
-        assert_ne!(
-            one,
-            envelope_checkpoint_scope(&EnvelopeOptions::unlisted(), b"agent one")
-        );
+        let scope = |options: &EnvelopeOptions, hash: Option<&[u8; 32]>, payer: &[u8]| {
+            envelope_checkpoint_scope(options, hash, payer).unwrap()
+        };
+        let one = scope(&options, None, b"agent one");
+        assert_eq!(one, scope(&options, None, b"agent one"));
+        assert_ne!(one, scope(&options, None, b"agent two"));
+        assert_ne!(one, scope(&options, None, b""));
+        assert_ne!(one, scope(&EnvelopeOptions::unlisted(), None, b"agent one"));
         // Without a payer scope, as before.
-        assert_eq!(envelope_checkpoint_scope(&options, b""), options.scope());
+        assert_eq!(scope(&options, None, b""), options.scope());
+
+        // An envelope built from a salted hash is named by it: the same
+        // hash and payer resume it, and it never shares the checkpoint of
+        // an upload that built its envelope from the data map, whatever the
+        // payer's scope holds.
+        let hash = [7u8; 32];
+        let from_hash = scope(&options, Some(&hash), b"agent one");
+        assert_eq!(from_hash, scope(&options, Some(&hash), b"agent one"));
+        assert_eq!(
+            from_hash,
+            rmp_serde::to_vec(&(options.scope(), &hash, &b"agent one"[..])).unwrap()
+        );
+        assert_ne!(from_hash, scope(&options, Some(&[8; 32]), b"agent one"));
+        assert_ne!(from_hash, scope(&options, Some(&hash), b"agent two"));
+        assert_ne!(from_hash, one);
+        let mut posing = hash.to_vec();
+        posing.extend_from_slice(b"agent one");
+        assert_ne!(from_hash, scope(&options, None, &posing[..]));
+        assert_ne!(from_hash, scope(&options, None, &from_hash[..]));
+        assert!(from_hash[0] & ant_listings::Flags::RESERVED != 0);
+        assert!(one[0] & ant_listings::Flags::RESERVED == 0);
         // Kept records too.
         let dir = Path::new("/data");
         let address = [3u8; 32];

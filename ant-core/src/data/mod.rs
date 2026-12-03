@@ -76,8 +76,6 @@ pub use client::file::{
     FileDownloadWithPeerReport, FileUploadResult, UploadCostEstimate, UploadEvent, Visibility,
     CARRIED_STATE_REFUSED,
 };
-#[cfg(feature = "native")]
-pub use client::records_body::write_records_body;
 pub use client::merkle::{
     finalize_merkle_batch, MerkleBatchPaymentResult, PaymentMode, PreparedMerkleBatch,
     BATCH_PAYMENTS_REFUSED, DEFAULT_MERKLE_THRESHOLD,
@@ -87,6 +85,8 @@ pub use client::pointer::{
     FinalState, FinalityStatus, PointerController, PointerFinality, PointerTransfer, SeedState,
     SeedsView,
 };
+#[cfg(feature = "native")]
+pub use client::records_body::write_records_body;
 pub use client::upload::{MerkleUploadPayment, UploadPayment};
 #[cfg(feature = "native")]
 pub use client::upload_checkpoint::{

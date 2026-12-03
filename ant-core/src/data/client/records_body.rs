@@ -16,8 +16,8 @@
 //! The child data maps that self-encryption makes for a large file are
 //! encrypted, and are ordinary pieces.
 
+use crate::client_engine::files::decode_canonical_map;
 use crate::data::error::{Error, Result};
-use self_encryption::DataMap;
 use std::io::{ErrorKind, Read, Write};
 
 /// The bytes of the length before each piece: a big-endian `u32`.
@@ -49,8 +49,7 @@ pub fn write_records_body<W: Write, P: AsRef<[u8]>>(
 
 /// Read the records body from `reader`, giving each piece to `piece` in the
 /// body's order. One piece is held at a time, so the memory used stays within
-/// one piece however long the body is. Returns how many pieces the body
-/// holds.
+/// one piece however long the body is.
 ///
 /// # Errors
 ///
@@ -62,7 +61,7 @@ pub fn write_records_body<W: Write, P: AsRef<[u8]>>(
 pub(crate) fn read_records_body<R: Read>(
     mut reader: R,
     mut piece: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<usize> {
+) -> Result<()> {
     let mut bytes = Vec::new();
     let mut count = 0;
     loop {
@@ -97,20 +96,15 @@ pub(crate) fn read_records_body<R: Read>(
     if count == 0 {
         return Err(malformed("it holds no pieces".to_string()));
     }
-    Ok(count)
+    Ok(())
 }
 
-/// Whether `bytes` are exactly a data map: they decode as one, the map passes
-/// the listings format's checks, and [`ant_listings::encode_data_map`] gives
-/// these very bytes for it, with nothing before or after. This is the check
-/// the listings format's own decoder makes. A piece that only holds a data
-/// map among other bytes is not one, and an encrypted piece never decodes as
-/// one.
+/// Whether `bytes` are exactly a data map: the bytes
+/// [`ant_listings::encode_data_map`] gives for one
+/// ([`decode_canonical_map`]). A piece that only holds a data map among other
+/// bytes is not one, and an encrypted piece never decodes as one.
 pub(crate) fn is_data_map(bytes: &[u8]) -> bool {
-    rmp_serde::from_slice::<DataMap>(bytes)
-        .ok()
-        .and_then(|map| ant_listings::encode_data_map(&map).ok())
-        .is_some_and(|canonical| canonical == bytes)
+    decode_canonical_map(bytes).is_ok()
 }
 
 /// Read into `buffer` until it is full or the reader ends, returning how many
@@ -208,8 +202,6 @@ mod tests {
         assert_eq!(body, raw(&[&[1], &[2; 300], &[3; 70_000], &[1]]));
         assert_eq!(&body[..4], &[0, 0, 0, 1], "a big-endian length first");
         assert_eq!(read(&body).unwrap(), pieces);
-        let count = read_records_body(body.as_slice(), |_| Ok(())).unwrap();
-        assert_eq!(count, 4);
     }
 
     #[test]
@@ -300,6 +292,10 @@ mod tests {
         assert!(!is_data_map(&longer));
         assert!(read(&raw(&[&longer[..]])).is_ok());
         assert!(!is_data_map(&map_bytes[..map_bytes.len() - 1]));
+        let named = rmp_serde::to_vec_named(&map).unwrap();
+        assert_ne!(named, map_bytes);
+        assert!(!is_data_map(&named));
+        assert!(read(&raw(&[&named[..]])).is_ok());
     }
 
     #[test]

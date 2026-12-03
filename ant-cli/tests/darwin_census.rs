@@ -344,9 +344,11 @@ const DEVNET_CLIENT: &str = "LocalDevnet (the devnet feature: tests and local de
     folder.";
 
 const NOT_A_MAP: &str = "Decodes a quote, proof, peer record or receipt, not a data map.";
-const PIECE_CHECK: &str = "Tries a piece of a records body, at most one piece of \
-    MAX_CHUNK_SIZE, as a data map only to refuse it when it is exactly one (it decodes, passes \
-    the listings format's checks and encodes back to the same bytes); the map is never used.";
+const CANONICAL_MAP: &str = "Accepts only the bytes encode_data_map gives for a data map (it \
+    decodes, passes the listings format's checks and encodes back to the same bytes), not \
+    network bytes: a piece of a records body, at most MAX_CHUNK_SIZE, tried only to refuse it \
+    when it is exactly a data map, and the data map the page gives the browser core's \
+    saltedHash, refused unless a reveal would accept it. The map is never used.";
 
 const STORE_SITES: &[Site] = &[
     (
@@ -2207,6 +2209,13 @@ const DECODE_SITES: &[Site] = &[
         BOUNDED_MAP,
     ),
     (
+        "ant-core/src/client_engine/files.rs",
+        "decode_canonical_map",
+        "rmp_serde::from_slice",
+        1,
+        CANONICAL_MAP,
+    ),
+    (
         "ant-core/src/data/client/adaptive.rs",
         "load_snapshot",
         "serde_json::from_slice",
@@ -2289,13 +2298,6 @@ const DECODE_SITES: &[Site] = &[
         "rmp_serde::from_slice",
         1,
         NOT_A_MAP,
-    ),
-    (
-        "ant-core/src/data/client/records_body.rs",
-        "is_data_map",
-        "rmp_serde::from_slice",
-        1,
-        PIECE_CHECK,
     ),
     (
         "ant-core/src/data/client/shared_wave.rs",

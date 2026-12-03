@@ -1208,7 +1208,8 @@ async fn a_root_request_paid_at_the_per_quote_vault_stores_with_single_node_proo
 /// is byte for byte the record a private upload of the file with that salt
 /// builds from the same payment, and the file reads back from it. That record
 /// is built here, not by a second upload, which would find the envelope
-/// stored and pay nothing for it.
+/// stored and pay nothing for it. A body that holds the envelope among its
+/// pieces is refused first, before anything is paid.
 async fn pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_private_upload(
     testnet: Arc<MiniTestnet>,
 ) {
@@ -1233,6 +1234,32 @@ async fn pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_privat
     let (salt, address) = root_salt(&testnet, &map);
     let mut body = NamedTempFile::new().expect("a temp file");
     write_records_body(&mut body, &pieces).expect("write the records body");
+
+    // A body that holds the envelope among its pieces is refused before
+    // anything is paid: the upload builds the envelope and stores it last.
+    let private = Envelope::withheld(&map, &salt, Metadata::default(), ShownFields::ALL, false)
+        .expect("the private envelope");
+    let mut with_envelope = NamedTempFile::new().expect("a temp file");
+    let mut sent = pieces.clone();
+    sent.push(Bytes::from(private.to_bytes()));
+    write_records_body(&mut with_envelope, &sent).expect("write the records body");
+    let refused = client
+        .file_upload_encrypted_with_payer(
+            with_envelope.path(),
+            Some(salted_hash(&salt, &map_bytes)),
+            Visibility::default(),
+            PaymentMode::Single,
+            &payer,
+            None,
+        )
+        .await;
+    let reason = match refused {
+        Err(Error::InvalidData(reason)) => reason,
+        other => panic!("expected the body refused, got {:?}", other.map(|_| ())),
+    };
+    assert!(reason.contains("this upload's envelope"), "{reason}");
+    assert_eq!(payer.asked_root.load(Ordering::SeqCst), 0);
+    assert_eq!(payer.asked_per_quote.load(Ordering::SeqCst), 0);
 
     let waves = logs(&testnet, vault, ROOT_PAID).await.len();
     let result = client
@@ -1293,8 +1320,6 @@ async fn pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_privat
     let revealed = record
         .with_reveal(map_bytes.clone(), salt)
         .expect("the device reveals the record");
-    let private = Envelope::withheld(&map, &salt, Metadata::default(), ShownFields::ALL, false)
-        .expect("the private envelope");
     let private_record = EnvelopeProof::from_payment(&private, &proven.payment)
         .and_then(|record| record.with_reveal(map_bytes, salt))
         .expect("a private upload's record");

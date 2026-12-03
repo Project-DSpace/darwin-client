@@ -255,7 +255,9 @@ impl EnvelopeOptions {
     ///
     /// Returns [`EnvelopeError::InvalidDataMap`] for readable choices, whose
     /// envelope carries the data map itself, and an error if the metadata
-    /// breaks a format rule.
+    /// breaks a format rule. The upload engine refuses readable choices
+    /// before it gets here; this keeps the method from building a private
+    /// envelope for them.
     #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub(crate) fn withheld_envelope(
         &self,
@@ -263,7 +265,7 @@ impl EnvelopeOptions {
     ) -> Result<Envelope, EnvelopeError> {
         if self.readable {
             return Err(EnvelopeError::InvalidDataMap(
-                "missing: a readable envelope carries the data map".into(),
+                "a readable envelope is built from the data map, not from a salted hash".into(),
             ));
         }
         Envelope::withheld_hash(salted_hash, self.metadata.clone(), self.shown, self.in_index)
@@ -1544,7 +1546,13 @@ mod tests {
         assert!(proof_data_map(&revealed).unwrap() == map);
 
         // Readable choices carry the data map: no envelope from a hash.
-        assert!(EnvelopeOptions::unlisted().withheld_envelope([1; 32]).is_err());
+        let readable = EnvelopeOptions::unlisted()
+            .withheld_envelope([1; 32])
+            .unwrap_err();
+        assert!(
+            readable.to_string().contains("not from a salted hash"),
+            "{readable}"
+        );
         // A salt without its data map builds no record, and says so.
         let mut lone = paid_envelope(&map, &options);
         complete_upload_envelope(&mut lone.upload, None, Some(&lone.proof_bytes), None).await;

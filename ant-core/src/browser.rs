@@ -285,15 +285,7 @@ pub fn decrypt_public_file(
 /// lets anyone with its address read the file.
 pub fn salted_hash(salt: &[u8], data_map: &[u8]) -> Result<[u8; 32], BrowserError> {
     let salt = record_salt(salt)?;
-    let decoded: DataMap = rmp_serde::from_slice(data_map)
-        .map_err(|error| BrowserError::DataMap(error.to_string()))?;
-    let encoded = ant_listings::encode_data_map(&decoded)
-        .map_err(|error| BrowserError::DataMap(error.to_string()))?;
-    if encoded != data_map {
-        return Err(BrowserError::DataMap(
-            "the bytes are not the data map's canonical encoding".to_string(),
-        ));
-    }
+    crate::client_engine::files::decode_canonical_map(data_map).map_err(BrowserError::DataMap)?;
     Ok(ant_listings::salted_hash(&salt, data_map))
 }
 

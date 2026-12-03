@@ -37,6 +37,21 @@ pub(crate) fn public_map_record(map: &DataMap) -> Result<([u8; 32], Bytes), Stri
     Ok((ant_protocol::compute_address(&bytes), bytes))
 }
 
+/// Decode a data map from exactly the bytes [`ant_listings::encode_data_map`]
+/// gives for it: they decode as one, the map passes the listings format's
+/// checks, and it encodes back to these very bytes, with nothing before or
+/// after and in no other msgpack form. It is the check the listings format's
+/// own decoder makes, which that crate keeps private. These are the bytes an
+/// envelope's salted hash is taken over and a reveal accepts.
+pub(crate) fn decode_canonical_map(bytes: &[u8]) -> Result<DataMap, String> {
+    let map: DataMap = rmp_serde::from_slice(bytes).map_err(|e| e.to_string())?;
+    let canonical = ant_listings::encode_data_map(&map).map_err(|e| e.to_string())?;
+    if canonical != bytes {
+        return Err("the bytes are not the data map's canonical encoding".to_string());
+    }
+    Ok(map)
+}
+
 /// Address and bytes of an envelope, stored as one record.
 #[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub(crate) fn envelope_record(envelope: &ant_listings::Envelope) -> ([u8; 32], Bytes) {
