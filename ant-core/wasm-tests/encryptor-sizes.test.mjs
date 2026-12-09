@@ -43,9 +43,12 @@ test("a size whose chunk tables cannot be allocated is refused, and WASM still e
 });
 
 test("a size of 4 GiB and more is taken whole, not modulo 2^32, and not limited to 1 GB", () => {
-  // 2^32 + 4096 bytes read as 4096 would be one read of 4096 bytes; taken
-  // whole, the first record takes three reads of a whole chunk each.
-  for (const size of [1_000_000_001, FOUR_GIB + 4096, 5 * 2 ** 30]) {
+  // Taken whole, each size gives a first record from three reads of a whole
+  // chunk each. Two sizes find a size taken modulo 2^32: 2^32 + 4096 bytes
+  // taken as 4096 would be one read of 4096 bytes, and 2^32 + 2 bytes taken as
+  // 2 would be refused as under 3 bytes. 5 GiB modulo 2^32 is 1 GiB, which
+  // gives the same reads, so that size finds only a limit under 5 GiB.
+  for (const size of [1_000_000_001, FOUR_GIB + 2, FOUR_GIB + 4096, 5 * 2 ** 30]) {
     const reads = [];
     const encryptor = new BrowserFileEncryptor(size, (offset, length) => {
       reads.push([offset, length]);

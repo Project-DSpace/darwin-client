@@ -929,26 +929,116 @@ mod tests {
         Ok((chunks, crate::serialize(&data_map)?))
     }
 
+    /// The BLAKE3 hash, as hex, of chunk addresses in their order.
+    fn hash_of_addresses(addresses: impl Iterator<Item = XorName>) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for address in addresses {
+            let _ = hasher.update(&address.0);
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    /// What unpatched self_encryption 0.36.2 from crates.io gives, with the default
+    /// MAX_CHUNK_SIZE, for the bytes `i * 31 % 251` (i = 0, 1, ...) of a size: the chunk
+    /// count, the hash of the chunk addresses in the order stream_encrypt yields them and in
+    /// the order encrypt returns them, and the serialized DataMap, which both give.
+    struct Crates0362 {
+        size: usize,
+        chunks: usize,
+        stream_addresses: &'static str,
+        encrypt_addresses: &'static str,
+        data_map: &'static str,
+    }
+
+    // Three chunks (3 bytes, and 50,000 bytes with a remainder in the third chunk), four
+    // chunks with a remainder of one byte, and five chunks with a remainder of half a chunk.
+    // The counts include the chunks of the child DataMaps.
+    const CRATES_0_36_2: [Crates0362; 4] = [
+        Crates0362 {
+            size: 3,
+            chunks: 3,
+            stream_addresses: "9c17aff79db41effa4e0c34b8ffda335652f6d02d698c359c43899aa7680d49a",
+            encrypt_addresses: "7a1ca97b20979c5d672822cab0311cd3380a12c1d47bf2be0098afffeb865238",
+            data_map: "01030000000000000000000000000000001d7a1fd90b7879cf4f8c9cf89c4cfa08a47d10f8d08228f94a824475d96fb58f2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213010000000000000001000000000000008bf0572348cfd26c95f67f4399fcd92ce1d3627ecaf08bc2d738b866c1885a75caee1107aa7f12826014bba0618397b944d06f339945f0de3e66a150a032f3b501000000000000000200000000000000f01dbdb15e75323e72a8b948d906368fe15d7b7686c91e55c1de4b9d1463affe35fdffc06c859ca44a24562a465e703262f9be97a1454c0b9b5a300233c897f6010000000000000000",
+        },
+        Crates0362 {
+            size: 50_000,
+            chunks: 3,
+            stream_addresses: "db6fd00eb672ec4e7157c75ffe4d498c89efebc06d4811e8768aea2f7b87abf3",
+            encrypt_addresses: "aa58437eef0e4b8af88553dea8c7875b155db7834a108a37b4a6f8fdde3e48fa",
+            data_map: "0103000000000000000000000000000000a3ca04f9f880edb488f579a4629b2c8c3b1ef2ae81708cf99642b308242303d2ff3f65066ba845786d32a4e0b08de0dfaf100f09e95a6a6f791bf9c7a67862e31a4100000000000001000000000000003daed8f73d0d2accfb2087e10e78494bf71370233064c5890dca463fd4ad46204c18645895257befdec6b8a173b46e2588ce22231ea9f18817d49a4c1fc319481a410000000000000200000000000000621093a046b12eb3b9fc6f2faf96b11b6dff1da523382aec241e7efc475751878d64934ea0a8a3a85d0ddcb09945a4494d1b4a93a13eeff440f458a8bc5150e31c4100000000000000",
+        },
+        Crates0362 {
+            size: 3 * 4_190_208 + 1,
+            chunks: 7,
+            stream_addresses: "ed6ab0c257c4ecf82dcbecdc6b9f0c3d91c2ab8ce1c195766d39b5cb22d4de1d",
+            encrypt_addresses: "bf98320742f39cc4ed2e1a7b7c8c40e66ef042ced3727073894d9ce494e49c9f",
+            data_map: "010300000000000000000000000000000048654fb67aebbe2ecba8fa00cc2d95ac38f9212e1bd80adf505fa57a3f9cdb8d6b6d207867d79c4aa89fadaca4c5f17a0753ece9c037f66a915b1020d71e7bcb6e0000000000000001000000000000000ebae546d86cf970f86afb23f20061c3a095b7e582a3ef50b14818de7ed22ff0bbf714a8f595378c01d9d4526ec17280c4cb2f8ffc7567aa4091c52ef210f6ad6e0000000000000002000000000000009f95529a216f3a01fb8a2e06f65690a79400fd214eced702fbd6852dac3bd7df59f0a7c3f920c489028438ddd093d3a03f682836ec4277728885d317cbc9f4fc6e00000000000000010100000000000000",
+        },
+        Crates0362 {
+            size: 4 * 4_190_208 + 4_190_208 / 2,
+            chunks: 8,
+            stream_addresses: "8be9d6062437afff74e8698c76137ac3a22435956bcbf237978d657153615d8d",
+            encrypt_addresses: "bfcb63f593c07235f04747fe433ac0b7b5667ef9325214278302684a633129d7",
+            data_map: "010300000000000000000000000000000046120bd3debb94d176b442c799dc8f82ffac28d89d6bf4645f0a065ac63c3ed1bc41fc8ebb12509cd79f92ce4884e650f93c87d71c81f4c1de57771709d11b5c88000000000000000100000000000000d5728312bf46725104635da2fa9c83ee9bef04a287611e0f3ca412207b84334f6561221af1ca4b7ee4ae092827481d58c597ef7f09563717b9c9191988aefcbc880000000000000002000000000000008c8aad851a7625bb213afcae60d4e294f80886a77186cbd0cd4b59cc9542644d596815eb4ea7caab99882b6f0ac64906af802cda1d01ee5139c44495d8e13a598a00000000000000010100000000000000",
+        },
+    ];
+
     #[test]
-    fn stream_encrypt_u64_gives_what_stream_encrypt_gives() -> Result<()> {
-        for data_size in [3, 1024, 50_000, 3 * crate::MAX_CHUNK_SIZE + 1] {
-            let data = random_bytes(data_size);
-            let pieces = || data.chunks(8192).map(Bytes::copy_from_slice);
+    fn encryption_gives_what_crates_io_0_36_2_gives() -> Result<()> {
+        // The records were made with the default MAX_CHUNK_SIZE.
+        if crate::MAX_CHUNK_SIZE != 4_190_208 {
+            return Ok(());
+        }
+        for expected in &CRATES_0_36_2 {
+            let size = expected.size;
+            let data = Bytes::from((0..size).map(|i| (i * 31 % 251) as u8).collect::<Vec<_>>());
+            let pieces = || data.chunks(65_536).map(Bytes::copy_from_slice);
+            for (entry, stream) in [
+                ("stream_encrypt_u64", stream_encrypt_u64(size as u64, pieces())?),
+                ("stream_encrypt", stream_encrypt(size, pieces())?),
+            ] {
+                let (chunks, data_map) = encrypt_all(stream)?;
+                assert_eq!(chunks.len(), expected.chunks, "{} of {} bytes", entry, size);
+                assert_eq!(
+                    hash_of_addresses(chunks.into_iter().map(|(address, _)| address)),
+                    expected.stream_addresses,
+                    "{} of {} bytes",
+                    entry,
+                    size
+                );
+                assert_eq!(
+                    hex::encode(data_map),
+                    expected.data_map,
+                    "{} of {} bytes",
+                    entry,
+                    size
+                );
+            }
+            let (data_map, chunks) = crate::encrypt(data.clone())?;
+            assert_eq!(chunks.len(), expected.chunks, "encrypt of {} bytes", size);
             assert_eq!(
-                encrypt_all(stream_encrypt_u64(data_size as u64, pieces())?)?,
-                encrypt_all(stream_encrypt(data_size, pieces())?)?,
-                "{data_size} bytes"
+                hash_of_addresses(
+                    chunks
+                        .iter()
+                        .map(|chunk| crate::hash::content_hash(&chunk.content))
+                ),
+                expected.encrypt_addresses,
+                "encrypt of {} bytes",
+                size
+            );
+            assert_eq!(
+                hex::encode(crate::serialize(&data_map)?),
+                expected.data_map,
+                "encrypt of {} bytes",
+                size
             );
         }
-        for data_size in [0, 2] {
-            let refused = |result: Result<EncryptionStream<std::iter::Empty<Bytes>>>| {
-                result.err().map(|error| error.to_string())
-            };
-            let refusal = refused(stream_encrypt(data_size, std::iter::empty()));
-            assert!(refusal.is_some(), "{} bytes", data_size);
-            assert_eq!(
-                refused(stream_encrypt_u64(data_size as u64, std::iter::empty())),
-                refusal
+        for size in [0, 2] {
+            assert!(
+                stream_encrypt_u64(size, std::iter::empty::<Bytes>()).is_err(),
+                "{} bytes",
+                size
             );
         }
         Ok(())

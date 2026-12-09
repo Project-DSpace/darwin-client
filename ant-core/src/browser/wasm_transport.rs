@@ -3323,11 +3323,10 @@ impl BrowserNetworkClient {
             size.checked_add(chunk.src_size as u64)
                 .ok_or("file size overflow")
         })?;
-        if !(self_encryption::MIN_ENCRYPTABLE_BYTES as u64..=super::MAX_BROWSER_FILE_BYTES as u64)
-            .contains(&staged.size)
-        {
+        if staged.size < self_encryption::MIN_ENCRYPTABLE_BYTES as u64 {
             return Err("invalid staged DataMap file size".into());
         }
+        super::check_public_file_size(staged.size)?;
         for chunk in &staged.chunks {
             if !staged
                 .records

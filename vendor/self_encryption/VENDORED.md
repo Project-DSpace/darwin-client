@@ -20,8 +20,10 @@
 # - src/stream_encrypt.rs: EncryptionStream holds the size as a u64. stream_encrypt_u64(u64, ..)
 #   is new and public; stream_encrypt(usize, ..) keeps its signature and calls it. A size whose
 #   chunk count does not fit usize, or whose chunk tables cannot be allocated (try_reserve_exact),
-#   is an error, not an abort. New tests: stream_encrypt_u64 gives what stream_encrypt gives, and
-#   a table that cannot be allocated is an error.
+#   is an error, not an abort. New tests: stream_encrypt_u64, stream_encrypt and encrypt give
+#   the chunk addresses and DataMap that unpatched crates.io 0.36.2 gives for four sizes, from 3
+#   bytes to five chunks (recorded from a run of the crates.io crate), and a table that cannot be
+#   allocated is an error.
 # - src/lib.rs: exports stream_encrypt_u64.
 # Drop this copy once an upstream release takes the stream encryptor's size as a u64.
 
@@ -32,6 +34,6 @@ one) is recorded as the sha256 of its `git ls-tree -r` lines. The rest is
 crates.io 0.36.2's files unchanged, less what the copy leaves out (above):
 
 - src/lib.rs blob: 8a34e0df1ef95237f7fde28e3eb2994ca1153936
-- src/stream_encrypt.rs blob: bbbc251a77c403384028c340eddfeb16c8288093
-- src/utils.rs blob: 05c2709ef08a38c3869d7350f696daf314ecdc3e
+- src/stream_encrypt.rs blob: 58d6deefad53e13ec9d1198caa04f75fb8d4d1d4
+- src/utils.rs blob: d8fcf5795e8a8b8cabe7529cac1fcf9125322385
 - rest sha256: 912b1824ea301ecc774f44f0dd4d9cb46dbc5906c64722832bb5d92fced44c67

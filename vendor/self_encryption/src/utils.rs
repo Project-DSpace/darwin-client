@@ -558,10 +558,12 @@ mod tests {
             sizes.extend([size - 2, size - 1, size, size + 1, size + 2]);
         }
         // k chunks of MAX_CHUNK_SIZE: one byte less, exactly, and each case of the remainder
-        // (none, under MIN_CHUNK_SIZE, from MIN_CHUNK_SIZE up to one byte under a chunk).
+        // (none, and from MIN_CHUNK_SIZE up to one byte under a chunk). While MIN_CHUNK_SIZE is
+        // 1, the only remainder under MIN_CHUNK_SIZE is none, so no size reaches the
+        // `remainder < min_chunk_size` branch of get_chunk_size_u64, here or in upstream.
         for k in [3, 4, 5, 6, 7, 10, 100, 1024, 1025, 1026, 1281, 1282] {
             sizes.push(k * max - 1);
-            for remainder in [0, min - 1, min, min + 1, max / 2, max - 1] {
+            for remainder in [0, min, min + 1, max / 2, max - 1] {
                 sizes.push(k * max + remainder);
             }
         }

@@ -206,7 +206,8 @@ jobs:
 
       # vendor/self_encryption's own tests, under this repository's Cargo.lock
       # too: among them, that its u64 chunk layout is crates.io's usize layout
-      # and that stream_encrypt_u64 gives what stream_encrypt gives.
+      # and that stream_encrypt_u64, stream_encrypt and encrypt give the chunk
+      # addresses and DataMap recorded from unpatched crates.io 0.36.2.
       - name: Vendored self_encryption
         run: cargo test --locked -p self_encryption
 

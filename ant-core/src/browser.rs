@@ -40,13 +40,26 @@ use std::collections::HashSet;
 ///
 /// `BrowserFileEncryptor` has no such limit. It reads a file through a worker a
 /// chunk at a time and holds a few chunks at once, so a file of any size a
-/// JavaScript number states exactly (a safe integer) is encrypted. Its tables,
-/// one entry for each chunk, are limited only by the memory WASM can allocate:
-/// a size whose tables cannot be allocated is refused. Downloads are not
+/// JavaScript number states exactly (a safe integer) is encrypted. Its memory
+/// increases with the chunk count only: self_encryption allocates its chunk
+/// tables at the start and refuses a size whose tables cannot be allocated, and
+/// the encryptor adds a description of each record it makes, about 100 bytes.
+/// The staged public upload of its output keeps this limit. Downloads are not
 /// limited by this constant either: a complete download needs one buffer of the
 /// file's size, while `pipeTo` and range reads hold a bounded amount of
 /// plaintext.
 pub const MAX_BROWSER_FILE_BYTES: usize = 1_000_000_000;
+
+/// Refuses a public file of more than [`MAX_BROWSER_FILE_BYTES`], the limit of
+/// `encryptPublicFile` and of the staged public upload, and names the limit.
+fn check_public_file_size(size: u64) -> Result<(), String> {
+    if size > MAX_BROWSER_FILE_BYTES as u64 {
+        return Err(format!(
+            "public browser uploads are limited to {MAX_BROWSER_FILE_BYTES} bytes; the file has {size} bytes"
+        ));
+    }
+    Ok(())
+}
 
 /// One native self-encryption chunk descriptor exposed to the browser.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,11 +181,7 @@ pub fn encrypt_public_file(content: &[u8]) -> Result<BrowserEncryptedFile, Brows
             self_encryption::MIN_ENCRYPTABLE_BYTES
         )));
     }
-    if content.len() > MAX_BROWSER_FILE_BYTES {
-        return Err(BrowserError::Invalid(format!(
-            "browser files are limited to {MAX_BROWSER_FILE_BYTES} bytes"
-        )));
-    }
+    check_public_file_size(content.len() as u64).map_err(BrowserError::Invalid)?;
 
     let whole_file_hash = blake3::hash(content).to_hex().to_string();
     let (published_data_map, encrypted_chunks) =
@@ -898,6 +907,9 @@ mod wasm {
         /// safe integer. The file is read and encrypted at that exact size, 4 GiB
         /// and more included. The encryptor holds a few chunks of the file at a
         /// time and a short description of each chunk, not the whole file.
+        /// `uploadStagedPublicFile` refuses a file of more than
+        /// [`MAX_BROWSER_FILE_BYTES`] bytes, so a page that encrypts a file for
+        /// a public upload checks its size first.
         #[wasm_bindgen(constructor)]
         pub fn new(file_size: f64, read_chunk: Function) -> Result<Self, JsValue> {
             let file_size =
