@@ -1544,13 +1544,16 @@ mod tests {
         // The last record, the public data-map record, is refused, alone and
         // after the pieces, by its number in the call.
         let after = [pieces.as_slice(), &[data_map.content.as_slice()]].concat();
-        for (part, number) in [(vec![data_map.content.as_slice()], 1), (after, pieces.len() + 1)] {
+        for (part, number) in [
+            (vec![data_map.content.as_slice()], 1),
+            (after, pieces.len() + 1),
+        ] {
             let refused = records_part(&part).unwrap_err();
             assert!(
                 matches!(&refused, BrowserError::Invalid(message)
-                    if message.starts_with(&format!(
-                        "piece {number} of the records body is exactly a data map"
-                    ))),
+                if message.starts_with(&format!(
+                    "piece {number} of the records body is exactly a data map"
+                ))),
                 "{refused}"
             );
         }
