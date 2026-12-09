@@ -268,7 +268,12 @@ impl EnvelopeOptions {
                 "a readable envelope is built from the data map, not from a salted hash".into(),
             ));
         }
-        Envelope::withheld_hash(salted_hash, self.metadata.clone(), self.shown, self.in_index)
+        Envelope::withheld_hash(
+            salted_hash,
+            self.metadata.clone(),
+            self.shown,
+            self.in_index,
+        )
     }
 
     /// What identifies these choices apart from the salt, so an interrupted
@@ -1515,13 +1520,8 @@ mod tests {
         let chain = reader(serve(std::sync::Arc::new(std::sync::Mutex::new(chain))).await);
 
         let mut unrevealed = UploadEnvelope::new(from_hash, None);
-        complete_upload_envelope(
-            &mut unrevealed,
-            None,
-            Some(&paid.proof_bytes),
-            Some(&chain),
-        )
-        .await;
+        complete_upload_envelope(&mut unrevealed, None, Some(&paid.proof_bytes), Some(&chain))
+            .await;
         assert!(unrevealed.proof_checked, "{:?}", unrevealed.proof_problem);
         let record = unrevealed.proof.clone().expect("record");
         assert_eq!(record.data_map, None);

@@ -1224,7 +1224,10 @@ async fn pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_privat
     // salted hash.
     let content = Bytes::from(std::fs::read(file.path()).expect("read the file"));
     let (encrypted, pieces) = self_encryption::encrypt(content).expect("encrypt the file");
-    assert!(encrypted == map, "the data map an upload of the file computes");
+    assert!(
+        encrypted == map,
+        "the data map an upload of the file computes"
+    );
     let pieces = pieces
         .into_iter()
         .map(|piece| piece.content)
@@ -1325,7 +1328,9 @@ async fn pieces_encrypted_elsewhere_store_through_a_payer_and_reveal_as_a_privat
         .expect("a private upload's record");
     assert_eq!(
         revealed.to_bytes().expect("the revealed record's bytes"),
-        private_record.to_bytes().expect("a private upload's record's bytes")
+        private_record
+            .to_bytes()
+            .expect("a private upload's record's bytes")
     );
     reader
         .check_proof(&revealed)

@@ -218,11 +218,17 @@ mod tests {
         let mut body = raw(&[&[9]]);
         body.extend_from_slice(&u32::try_from(over).unwrap().to_be_bytes());
         let refused = message(read(&body));
-        assert!(refused.contains(&format!("piece 2 is {over} bytes")), "{refused}");
+        assert!(
+            refused.contains(&format!("piece 2 is {over} bytes")),
+            "{refused}"
+        );
         let mut body = raw(&[]);
         body.extend_from_slice(&u32::MAX.to_be_bytes());
         let refused = message(read(&body));
-        assert!(refused.contains(&format!("piece 1 is {} bytes", u32::MAX)), "{refused}");
+        assert!(
+            refused.contains(&format!("piece 1 is {} bytes", u32::MAX)),
+            "{refused}"
+        );
 
         // The writer refuses what the reader refuses.
         let mut out = Vec::new();
