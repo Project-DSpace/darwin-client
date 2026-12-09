@@ -57,7 +57,59 @@ use 64-bit arithmetic internally; the JavaScript API accepts exact, nonnegative
 `number` positions through `Number.MAX_SAFE_INTEGER` (just under 8 PiB). The
 resolved DataMap and seek index still occupy memory proportional to the number
 of chunks; content buffers stay bounded, including for seeks past 4 GiB.
-Uploads retain their existing size limits.
+
+`encryptPublicFile` and `uploadStagedPublicFile` refuse a file of more than
+1,000,000,000 bytes (`MAX_BROWSER_FILE_BYTES`), because they hold the whole file
+in memory; their refusal text is `"public browser uploads are limited to
+1000000000 bytes; the file has <size> bytes"`. `BrowserFileEncryptor` has no
+such limit. Its constructor is `new BrowserFileEncryptor(fileSize, read)`, where
+`read` is a synchronous function `(offset, length) => Uint8Array`. Browsers
+provide synchronous file reads only in a dedicated worker, so a page constructs
+it there. `fileSize` is a JavaScript `number`; a negative, fractional, `NaN`,
+infinite, or larger-than-`Number.MAX_SAFE_INTEGER` value is refused with `"file
+size must be a nonnegative safe integer"`, and a file of fewer than 3 bytes is
+refused (self-encryption's minimum). The file is read and encrypted at that
+exact size, 4 GiB and more included. The encryptor holds a few chunks of the
+file at a time and a short description of each chunk, not the whole file; a size
+whose chunk tables cannot be allocated is refused. The Node test of a 4 GiB file
+(`ant-core/wasm-tests/encryptor-sizes.test.mjs`) runs only with the environment
+variable `ANT_WASM_LARGE_FILE_TESTS=1`.
+
+A page can encrypt a private file on the device and send its pieces to a gateway
+as a records body. Each call of `BrowserFileEncryptor.nextRecord()` returns one
+record `{ address, content }`, until it returns `undefined`. The last record is
+the public data-map record: its `content` is the file's data map. A private
+upload does not send that record; the page uses its `content` as the data map
+and sends only the records before it. `recordsPart(pieces)` returns the records
+body of an array of `Uint8Array` pieces, in order, as one `Uint8Array`: for each
+piece, its length as 4 big-endian bytes, then its bytes. To send a private file
+encrypted with `BrowserFileEncryptor`, a page passes `recordsPart` the `content`
+of the records before the last one, a few at a time, and appends each result to
+the body in order; the parts joined in order are the body. `recordsPart` refuses
+an empty piece, a piece of more than 4,194,304 bytes (`MAX_CHUNK_SIZE`), and a
+piece that is exactly a data map, such as the last record of
+`BrowserFileEncryptor`. The pieces are processed one at a time, in order; the
+error names the first piece refused by its number in the call, starting from 1,
+and the call returns no bytes. The length of a piece is checked before the piece
+is copied into WASM memory. A body larger than the available memory returns an
+error, and an empty array returns an empty `Uint8Array`. The body is written by
+the same writer as the native records body (`ant_core::data::write_records_body`),
+with the same refusals; in Rust builds without the `native` feature (the
+`browser-wasm` build), both `ant_core::data::write_records_body` and
+`ant_core::browser::records_part` are available, and `records_part` takes the
+pieces in order and returns the records body with the writer's refusals.
+`saltedHash(salt, dataMap)` returns 64 lowercase hex digits: the BLAKE3 hash of
+the 32-byte `salt` followed by `dataMap` (the data map's canonical bytes). A
+salt that is not 32 bytes is refused (`"salt must be 32 bytes, not <n>"`), and
+bytes that are not a data map are refused; a gateway places this hash in the
+private envelope of the upload. `revealRecord(record, dataMap, salt)` adds the
+data map and the 32-byte salt to an envelope's payment record (hex text) and
+returns the revealed record as hex text, refusing a data map and salt that do
+not match the salted hash in the record's envelope; revealing a revealed record
+again returns the same record. `recordDataMap(record)` returns the data map of a
+revealed record as a `Uint8Array`, and refuses a record that does not reveal its
+data map. `ant-core/wasm-tests/private-records.test.mjs` shows these calls in
+order.
 
 `downloadPublicFile(file, concurrency?, onProgress?, { maxMemoryBytes?, signal? })`
 and its private-file counterpart allocate the output as one JavaScript
@@ -784,7 +836,8 @@ ant-core = { path = "ant-core" }
 ```
 
 From another project, take `ant-core` by a release tag, and repeat this repository's
-`[patch.crates-io]` entries for `ant-protocol` and `saorsa-core` from the same tag:
+`[patch.crates-io]` entries for `ant-protocol`, `saorsa-core`, and (for browser
+builds) `self_encryption` from the same tag:
 
 ```toml
 [dependencies]
@@ -793,6 +846,7 @@ ant-core = { git = "https://github.com/Project-DSpace/darwin-client", tag = "<ta
 [patch.crates-io]
 ant-protocol = { git = "https://github.com/Project-DSpace/darwin-client", tag = "<tag>" }
 saorsa-core = { git = "https://github.com/Project-DSpace/darwin-client", tag = "<tag>" }
+self_encryption = { git = "https://github.com/Project-DSpace/darwin-client", tag = "<tag>" }
 ```
 
 `<tag>` is a release's tag, such as `v0.3.11+ds.1`, the same in every line. The first patch puts
@@ -810,6 +864,15 @@ address before its relay (see [Bootstrap multiaddresses and browser
 defaults](#bootstrap-multiaddresses-and-browser-defaults)). Without it, `ant-core` still
 compiles, and dials a relay first, as upstream's does. Releases up to `v0.3.11+ds.10` have no
 `vendor/saorsa-core`: with one of those, leave the `saorsa-core` line out.
+
+The third puts `vendor/self_encryption`, `self_encryption` 0.36.2 from crates.io with the file
+size of its stream encryptor as `u64` (`stream_encrypt_u64`), in place of the crates.io release,
+so that the browser core, built for `wasm32` where `usize` has 32 bits, encrypts a file of 4 GiB
+or more (see `vendor/self_encryption/VENDORED.md`). Encrypted chunks and data maps are the same
+as crates.io's, byte for byte. A project repeats this entry only when it builds the browser core
+(the `browser-wasm` feature); without it, that build fails to compile (error `E0425`:
+`stream_encrypt_u64` is not found). A native build compiles and encrypts the same without the
+entry.
 
 A project that enables `ant-core`'s `devnet` feature also repeats this repository's
 `[patch.crates-io]` entry for `webrtc`, from darwin-node, with the `rev` from the same tag's
