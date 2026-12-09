@@ -154,5 +154,15 @@ test("recordsPart writes the records body of the pieces a private upload sends",
     () => recordsPart([pieces[0], new Uint8Array(2 ** 31)]),
     /piece 2 is 2147483648 bytes; a piece is 1 to 4194304 bytes/,
   );
+  // The pieces are treated one at a time, in order, as the native writer
+  // treats them: the error names the first piece refused.
+  assert.throws(
+    () => recordsPart([dataMap, new Uint8Array(0)]),
+    /piece 1 of the records body is exactly a data map/,
+  );
+  assert.throws(
+    () => recordsPart([pieces[0], new Uint8Array(0), dataMap]),
+    /piece 2 is 0 bytes; a piece is 1 to 4194304 bytes/,
+  );
   assert.deepEqual(recordsPart(pieces), body);
 });

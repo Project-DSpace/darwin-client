@@ -1230,19 +1230,33 @@ mod wasm {
     /// and appends each result to the body in order. The last record, the
     /// public data-map record, is not given: it is refused, as are an empty
     /// piece and a piece of more than 4194304 bytes (MAX_CHUNK_SIZE). The
-    /// error names the piece by its number in `pieces`, from 1, and no bytes
-    /// are returned. An empty array gives an empty `Uint8Array`.
+    /// pieces are treated one at a time, in order, and the error names the
+    /// first piece refused, by its number in `pieces`, from 1; no bytes are
+    /// returned. An empty array gives an empty `Uint8Array`.
     #[wasm_bindgen(js_name = recordsPart)]
     pub fn records_part_wasm(pieces: Vec<Uint8Array>) -> Result<Uint8Array, JsValue> {
         let to_js = |error: super::BrowserError| JsValue::from_str(&error.to_string());
-        // The length of each piece is checked before any piece is copied
-        // into WASM memory, so a piece the writer refuses for its length is
-        // never copied.
-        for (index, piece) in pieces.iter().enumerate() {
-            crate::data::client::records_body::check_length(index + 1, piece.length() as usize)
-                .map_err(|error| to_js(super::records_error(error)))?;
+        // The length of each piece is checked just before that piece is
+        // copied into WASM memory, so a piece refused for its length is never
+        // copied. That refusal ends the pieces the writer gets and is held in
+        // `refused`; the writer has accepted every piece before it. When the
+        // writer refuses an earlier piece, no later piece is looked at.
+        let mut refused = None;
+        let copied = pieces.iter().enumerate().map_while(|(index, piece)| {
+            let length = piece.length() as usize;
+            match crate::data::client::records_body::check_length(index + 1, length) {
+                Ok(()) => Some(piece.to_vec()),
+                Err(error) => {
+                    refused = Some(error);
+                    None
+                }
+            }
+        });
+        let written = super::records_part(copied);
+        if let Some(error) = refused {
+            return Err(to_js(super::records_error(error)));
         }
-        let body = super::records_part(pieces.iter().map(Uint8Array::to_vec)).map_err(to_js)?;
+        let body = written.map_err(to_js)?;
         Ok(Uint8Array::from(body.as_slice()))
     }
 
@@ -1589,6 +1603,26 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn records_part_names_the_first_piece_refused() {
+        let encrypted = encrypt_public_file(&fixture()).expect("encrypt fixture");
+        let (data_map, pieces) = encrypted.records.split_last().expect("records");
+        let data_map = data_map.content.as_slice();
+        let piece = pieces[0].content.as_slice();
+        let empty: &[u8] = &[];
+        // The writer treats the pieces one at a time, in order, so the error
+        // names the first piece refused, whatever the pieces after it.
+        let refused = records_part([data_map, empty]).unwrap_err().to_string();
+        assert!(
+            refused.contains("piece 1 of the records body is exactly a data map"),
+            "{refused}"
+        );
+        let refused = records_part([piece, empty, data_map])
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("piece 2 is 0 bytes"), "{refused}");
     }
 
     /// The native half of a check that the browser build's
