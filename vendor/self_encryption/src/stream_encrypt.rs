@@ -945,7 +945,7 @@ mod tests {
                 result.err().map(|error| error.to_string())
             };
             let refusal = refused(stream_encrypt(data_size, std::iter::empty()));
-            assert!(refusal.is_some(), "{data_size} bytes");
+            assert!(refusal.is_some(), "{} bytes", data_size);
             assert_eq!(
                 refused(stream_encrypt_u64(data_size as u64, std::iter::empty())),
                 refusal
@@ -961,7 +961,8 @@ mod tests {
         };
         assert!(
             refused.to_string().contains("Cannot allocate a table of"),
-            "{refused}"
+            "{}",
+            refused
         );
     }
 }

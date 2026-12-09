@@ -32,6 +32,6 @@ one) is recorded as the sha256 of its `git ls-tree -r` lines. The rest is
 crates.io 0.36.2's files unchanged, less what the copy leaves out (above):
 
 - src/lib.rs blob: 8a34e0df1ef95237f7fde28e3eb2994ca1153936
-- src/stream_encrypt.rs blob: ec23fa60f765020f2105ad533bd066b1d88141ba
+- src/stream_encrypt.rs blob: bbbc251a77c403384028c340eddfeb16c8288093
 - src/utils.rs blob: 05c2709ef08a38c3869d7350f696daf314ecdc3e
 - rest sha256: 912b1824ea301ecc774f44f0dd4d9cb46dbc5906c64722832bb5d92fced44c67
