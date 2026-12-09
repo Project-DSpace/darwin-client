@@ -3319,10 +3319,11 @@ impl BrowserNetworkClient {
             .await
             .map_err(|error| error.to_string())?;
         staged.chunks = super::chunk_infos(&root);
-        staged.size = staged.chunks.iter().try_fold(0usize, |size, chunk| {
-            size.checked_add(chunk.src_size).ok_or("file size overflow")
+        staged.size = staged.chunks.iter().try_fold(0u64, |size, chunk| {
+            size.checked_add(chunk.src_size as u64)
+                .ok_or("file size overflow")
         })?;
-        if !(self_encryption::MIN_ENCRYPTABLE_BYTES..=super::MAX_BROWSER_FILE_BYTES)
+        if !(self_encryption::MIN_ENCRYPTABLE_BYTES as u64..=super::MAX_BROWSER_FILE_BYTES as u64)
             .contains(&staged.size)
         {
             return Err("invalid staged DataMap file size".into());
@@ -3366,7 +3367,7 @@ impl BrowserNetworkClient {
         let descriptor = PublicFileDescriptor {
             name: staged.name,
             address: staged.address,
-            size: staged.size as u64,
+            size: staged.size,
             content_type: staged.content_type,
             blake3: staged.blake3,
             data_map_size: staged.data_map_size,
@@ -3884,6 +3885,15 @@ pub(crate) fn reject_unknown_keys(value: &JsValue, known: &[&str]) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// A nonnegative integer that JavaScript represents exactly, as a size,
+/// position or length given as a number; `label` names it in the refusal.
+pub(crate) fn safe_integer(value: f64, label: &str) -> Result<u64, String> {
+    if value < 0.0 || !js_sys::Number::is_safe_integer(&JsValue::from_f64(value)) {
+        return Err(format!("{label} must be a nonnegative safe integer"));
+    }
+    Ok(value as u64)
 }
 
 fn js_error_message(value: JsValue) -> String {

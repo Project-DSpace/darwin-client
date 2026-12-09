@@ -33,12 +33,19 @@ use self_encryption::{ChunkInfo, DataMap, EncryptedChunk};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-/// Maximum file size accepted by the browser upload API (1 GB decimal).
+/// Maximum file size (1 GB decimal) of `encryptPublicFile`
+/// ([`encrypt_public_file`]), which holds the whole file and its encrypted
+/// records in memory, and of the staged public upload
+/// (`uploadStagedPublicFile`).
 ///
-/// The page upload path streams through a worker and browser storage; the
-/// legacy encryption binding remains memory-bound. Downloads are not limited by
-/// this constant: a complete download needs one buffer of the file's size,
-/// while `pipeTo` and range reads hold a bounded amount of plaintext.
+/// `BrowserFileEncryptor` has no such limit. It reads a file through a worker a
+/// chunk at a time and holds a few chunks at once, so a file of any size a
+/// JavaScript number states exactly (a safe integer) is encrypted. Its tables,
+/// one entry for each chunk, are limited only by the memory WASM can allocate:
+/// a size whose tables cannot be allocated is refused. Downloads are not
+/// limited by this constant either: a complete download needs one buffer of the
+/// file's size, while `pipeTo` and range reads hold a bounded amount of
+/// plaintext.
 pub const MAX_BROWSER_FILE_BYTES: usize = 1_000_000_000;
 
 /// One native self-encryption chunk descriptor exposed to the browser.
@@ -87,7 +94,7 @@ pub struct BrowserStagedFile {
     pub blake3: String,
     /// Plaintext file size.
     #[serde(default)]
-    pub size: usize,
+    pub size: u64,
     /// Serialized public DataMap size.
     #[serde(default)]
     pub data_map_size: usize,
@@ -353,11 +360,10 @@ mod wasm {
         ice_password_from_sdp, parse_response_frame, parse_webrtc_direct_multiaddr,
         server_answer_sdp, v2_server_ice_credential, BrowserEndpointInput,
     };
-    use super::wasm_transport::reject_unknown_keys;
+    use super::wasm_transport::{reject_unknown_keys, safe_integer};
     use super::{
         chunk_infos, content_address, decrypt_public_file, encrypt_public_file, verify_record,
         BrowserLinkView, BrowserManifestView, BrowserRecord, BrowserRecordInfo, BrowserStagedFile,
-        MAX_BROWSER_FILE_BYTES,
     };
     use ant_protocol::transport::{
         run_iterative_lookup, IterativeLookup, LookupConfig, LookupKey, LookupNode, LookupQuery,
@@ -872,8 +878,8 @@ mod wasm {
     #[wasm_bindgen(js_name = BrowserFileEncryptor)]
     pub struct BrowserFileEncryptor {
         stream: self_encryption::EncryptionStream<Box<dyn Iterator<Item = Bytes>>>,
-        file_size: usize,
-        bytes_read: Rc<Cell<usize>>,
+        file_size: u64,
+        bytes_read: Rc<Cell<u64>>,
         read_error: Rc<RefCell<Option<String>>>,
         whole_file_hasher: Rc<RefCell<blake3::Hasher>>,
         data_map_records: HashMap<[u8; 32], Bytes>,
@@ -887,21 +893,23 @@ mod wasm {
         ///
         /// Browsers expose synchronous `File` reads only inside dedicated workers,
         /// so page code should construct this class there rather than on the UI thread.
+        ///
+        /// `file_size` is a JavaScript number, refused unless it is a nonnegative
+        /// safe integer. The file is read and encrypted at that exact size, 4 GiB
+        /// and more included. The encryptor holds a few chunks of the file at a
+        /// time and a short description of each chunk, not the whole file.
         #[wasm_bindgen(constructor)]
-        pub fn new(file_size: usize, read_chunk: Function) -> Result<Self, JsValue> {
-            if file_size < self_encryption::MIN_ENCRYPTABLE_BYTES {
+        pub fn new(file_size: f64, read_chunk: Function) -> Result<Self, JsValue> {
+            let file_size =
+                safe_integer(file_size, "file size").map_err(|error| JsValue::from_str(&error))?;
+            if file_size < self_encryption::MIN_ENCRYPTABLE_BYTES as u64 {
                 return Err(JsValue::from_str(&format!(
                     "self-encryption requires at least {} bytes",
                     self_encryption::MIN_ENCRYPTABLE_BYTES
                 )));
             }
-            if file_size > MAX_BROWSER_FILE_BYTES {
-                return Err(JsValue::from_str(&format!(
-                    "browser files are limited to {MAX_BROWSER_FILE_BYTES} bytes"
-                )));
-            }
 
-            let bytes_read = Rc::new(Cell::new(0usize));
+            let bytes_read = Rc::new(Cell::new(0u64));
             let iterator_bytes_read = Rc::clone(&bytes_read);
             let read_error = Rc::new(RefCell::new(None));
             let iterator_error = Rc::clone(&read_error);
@@ -915,7 +923,9 @@ mod wasm {
                 if offset >= file_size {
                     return None;
                 }
-                let length = (file_size - offset).min(self_encryption::MAX_CHUNK_SIZE);
+                // The rest of the file, at most one chunk.
+                let rest = usize::try_from(file_size - offset).unwrap_or(usize::MAX);
+                let length = rest.min(self_encryption::MAX_CHUNK_SIZE);
                 let returned = match read_chunk.call2(
                     &JsValue::NULL,
                     &JsValue::from_f64(offset as f64),
@@ -944,10 +954,10 @@ mod wasm {
                 let mut content = vec![0u8; actual];
                 returned.copy_to(&mut content);
                 iterator_hasher.borrow_mut().update(&content);
-                iterator_bytes_read.set(offset + actual);
+                iterator_bytes_read.set(offset + actual as u64);
                 Some(Bytes::from(content))
             });
-            let stream = self_encryption::stream_encrypt(
+            let stream = self_encryption::stream_encrypt_u64(
                 file_size,
                 Box::new(iterator) as Box<dyn Iterator<Item = Bytes>>,
             )
@@ -1464,6 +1474,68 @@ mod tests {
         assert_eq!(
             record_data_map(&readable.to_hex().expect("hex")).expect("data map"),
             data_map
+        );
+    }
+
+    /// The native half of a check that the browser build's
+    /// `BrowserFileEncryptor` gives the output native encryption gives, for a
+    /// file of any size. It encrypts the first `ANT_ENCRYPTOR_PROOF_SIZE`
+    /// bytes of the file at `ANT_ENCRYPTOR_PROOF_FILE` with `stream_encrypt`,
+    /// reading 8 KiB at a time as a native upload reads a file, and prints one
+    /// line: `PROOF` and a JSON object with the size, the number of encrypted
+    /// pieces, the BLAKE3 hash of their addresses in order, the data map's
+    /// bytes in hex (as `encode_data_map` writes them, the bytes a private
+    /// upload keeps), the time taken and the peak memory. The browser half is
+    /// `wasm-tests/encryptor-proof.mjs`; the same size, pieces, addresses and
+    /// data map on both lines are the same output.
+    ///
+    /// `ANT_ENCRYPTOR_PROOF_FILE=<file> ANT_ENCRYPTOR_PROOF_SIZE=<bytes>
+    /// cargo test -p ant-core --lib -- --ignored --nocapture encryptor_proof`
+    #[test]
+    #[ignore = "reads the file that ANT_ENCRYPTOR_PROOF_FILE names"]
+    fn encryptor_proof_native_half() {
+        use std::io::Read;
+
+        let path = std::env::var("ANT_ENCRYPTOR_PROOF_FILE").expect("ANT_ENCRYPTOR_PROOF_FILE");
+        let size: u64 = std::env::var("ANT_ENCRYPTOR_PROOF_SIZE")
+            .expect("ANT_ENCRYPTOR_PROOF_SIZE")
+            .parse()
+            .expect("ANT_ENCRYPTOR_PROOF_SIZE is a number of bytes");
+        let started = std::time::Instant::now();
+        let mut file = std::fs::File::open(&path)
+            .expect("open the file")
+            .take(size);
+        let pieces = std::iter::from_fn(move || {
+            let mut piece = vec![0u8; 8192];
+            let read = file.read(&mut piece).expect("read the file");
+            if read == 0 {
+                return None;
+            }
+            piece.truncate(read);
+            Some(Bytes::from(piece))
+        });
+        let size_usize = usize::try_from(size).expect("the size fits usize");
+        let mut stream = self_encryption::stream_encrypt(size_usize, pieces).expect("stream");
+        let mut addresses = blake3::Hasher::new();
+        let mut count = 0u64;
+        for piece in stream.chunks() {
+            let (_, content) = piece.expect("an encrypted piece");
+            addresses.update(&ant_protocol::compute_address(&content));
+            count += 1;
+        }
+        let data_map =
+            ant_listings::encode_data_map(stream.datamap().expect("data map")).expect("encode");
+        let seconds = started.elapsed().as_secs_f64();
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let peak_kib: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|kib| kib.trim_end_matches("kB").trim().parse().ok())
+            .unwrap_or(0);
+        println!(
+            "PROOF {{\"side\":\"native\",\"size\":{size},\"pieces\":{count},\"addresses\":\"{}\",\"data_map\":\"{}\",\"seconds\":{seconds:.1},\"peak_rss_kib\":{peak_kib}}}",
+            addresses.finalize().to_hex(),
+            hex::encode(data_map),
         );
     }
 }

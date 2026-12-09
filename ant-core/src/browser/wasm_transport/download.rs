@@ -24,14 +24,6 @@ const NOT_WRITABLE_STREAM: &str = "destination must be a WritableStream";
 const UINT8_ARRAY: &str = "Uint8Array";
 const SUBARRAY: &str = "subarray";
 
-/// A nonnegative integer that JavaScript represents exactly.
-fn safe_integer(value: f64, label: &str) -> Result<u64, String> {
-    if value < 0.0 || !js_sys::Number::is_safe_integer(&JsValue::from_f64(value)) {
-        return Err(format!("{label} must be a nonnegative safe integer"));
-    }
-    Ok(value as u64)
-}
-
 fn js_string(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
