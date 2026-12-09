@@ -1,8 +1,15 @@
 [workspace]
-# vendor/ant-listings and vendor/saorsa-core are members so their own tests run
-# under this lock (`cargo test -p ant-listings`, `cargo test -p saorsa-core
-# --lib`); a plain `cargo build` or `cargo test` covers the default members only.
-members = ["ant-core", "ant-cli", "vendor/ant-listings", "vendor/saorsa-core"]
+# vendor/ant-listings, vendor/saorsa-core and vendor/self_encryption are
+# members so their own tests run under this lock (`cargo test -p ant-listings`,
+# `cargo test -p saorsa-core --lib`, `cargo test -p self_encryption`); a plain
+# `cargo build` or `cargo test` covers the default members only.
+members = [
+    "ant-core",
+    "ant-cli",
+    "vendor/ant-listings",
+    "vendor/saorsa-core",
+    "vendor/self_encryption",
+]
 default-members = ["ant-core", "ant-cli"]
 exclude = ["vendor/ant-protocol"]
 resolver = "2"
@@ -16,10 +23,14 @@ resolver = "2"
 [profile.dev.package."*"]
 opt-level = 2
 
-# "*" leaves out the workspace's members, and vendor/saorsa-core is one only so
-# its own tests run under this lock: it is optimised as the other dependencies
-# are, as it was when it came from crates.io.
+# "*" leaves out the workspace's members, and vendor/saorsa-core and
+# vendor/self_encryption are members only so their own tests run under this
+# lock: they are optimised as the other dependencies are, as they were when
+# they came from crates.io.
 [profile.dev.package.saorsa-core]
+opt-level = 2
+
+[profile.dev.package.self_encryption]
 opt-level = 2
 
 
@@ -37,6 +48,14 @@ ant-protocol = { path = "vendor/ant-protocol" }
 # (README, "Rust Library API"); without it, the client dials a relay first, as
 # upstream's does.
 saorsa-core = { path = "vendor/saorsa-core" }
+# self_encryption 0.36.2 from crates.io with the file size of its stream
+# encryptor as u64 (stream_encrypt_u64), so that the browser core, built for
+# wasm32 where usize has 32 bits, encrypts a file of 4 GiB or more; see
+# vendor/self_encryption/VENDORED.md. Encrypted chunks and data maps are
+# crates.io's, byte for byte. A project that builds ant-core's browser core
+# (the `browser-wasm` feature) repeats this entry (README, "Rust Library
+# API"); a native build compiles and encrypts the same without it.
+self_encryption = { path = "vendor/self_encryption" }
 # darwin-node's patched webrtc (its vendor/webrtc/VENDORED.md: closing a browser
 # session cancels a DTLS handshake still in progress), from the darwin-node
 # revision ant-core's tests and devnet run, so the in-process nodes are built

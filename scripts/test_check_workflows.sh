@@ -282,6 +282,10 @@ edit "${BUILD}" '        run: cargo test --locked -p saorsa-core --lib' '       
 expect "the vendored saorsa-core's tests not run" "(missing: run: cargo test --locked -p saorsa-core --lib)"
 
 fresh
+edit "${BUILD}" '        run: cargo test --locked -p self_encryption' '        run: "true"'
+expect "the vendored self_encryption's tests not run" "(missing: run: cargo test --locked -p self_encryption)"
+
+fresh
 edit "${BUILD}" '        run: bash scripts/check-darwin-nodes.sh target/release/darwin-nodes' '        run: "true"'
 expect "the release darwin-nodes not checked" "(missing: run: bash scripts/check-darwin-nodes.sh target/release/darwin-nodes)"
 

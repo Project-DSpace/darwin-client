@@ -3,10 +3,11 @@
 # client binary (from the ant-cli crate) and uploads it,
 # with its licence files and third-party notices, as the `darwin-linux-x64`
 # workflow artifact. Also checks that upstream's installers stay deleted, that
-# the vendored ant-listings and saorsa-core are the git objects their
-# VENDORED.md records, that the darwin-node revision the tests run is pinned
-# alike everywhere, with vendor/ant-protocol and vendor/saorsa-core equal to
-# its copies, and that the release gate holds (scripts/check-workflows.sh).
+# the vendored ant-listings, saorsa-core and self_encryption are the git
+# objects their VENDORED.md records, that the darwin-node revision the tests
+# run is pinned alike everywhere, with vendor/ant-protocol and
+# vendor/saorsa-core equal to its copies, and that the release gate holds
+# (scripts/check-workflows.sh).
 #
 # The artifact is CI output, made whether or not test.yml's end-to-end and
 # browser tests pass: for trying a commit, not for deployment. Deployments
@@ -65,13 +66,14 @@ jobs:
 
       # vendor/saorsa-core is saorsa-core 0.30.0 from crates.io with only the
       # dial order changed, as darwin-node vendors it
-      # (vendor/saorsa-core/VENDORED.md): the four patched files and the rest
-      # of the copy are the git objects that file records.
-      - name: Check the vendored saorsa-core
+      # (vendor/saorsa-core/VENDORED.md), and vendor/self_encryption is
+      # self_encryption 0.36.2 from crates.io with only its stream encryptor's
+      # file size made a u64 (vendor/self_encryption/VENDORED.md): each copy's
+      # patched files and the rest of the copy are the git objects its
+      # VENDORED.md records.
+      - name: Check the vendored saorsa-core and self_encryption
         shell: bash
         run: |
-          dir=vendor/saorsa-core
-          patched="src/client_routing.rs src/dht/core_engine.rs src/dht_network_manager.rs src/peer_record.rs"
           fail=0
           check() {
             if [[ -z "$2" || "$3" != "$2" ]]; then
@@ -79,17 +81,22 @@ jobs:
               fail=1
             fi
           }
-          for file in $patched; do
-            recorded=$(sed -n "s|^- $file blob: \([0-9a-f]\{40\}\)\$|\1|p" $dir/VENDORED.md)
-            check "$dir/$file" "$recorded" "$(git rev-parse "HEAD:$dir/$file")"
-          done
-          recorded=$(sed -n "s/^- rest sha256: \([0-9a-f]\{64\}\)\$/\1/p" $dir/VENDORED.md)
-          actual=$(git ls-tree -r HEAD $dir \
-            | awk -F'\t' -v dir="$dir" -v skip="VENDORED.md $patched" '
-                BEGIN { n = split(skip, s, " "); for (i = 1; i <= n; i++) drop[dir "/" s[i]] = 1 }
-                !($2 in drop)' \
-            | sha256sum | cut -d' ' -f1)
-          check "the rest of $dir" "$recorded" "$actual"
+          vendored() {
+            local dir=$1 patched=$2
+            for file in $patched; do
+              recorded=$(sed -n "s|^- $file blob: \([0-9a-f]\{40\}\)\$|\1|p" $dir/VENDORED.md)
+              check "$dir/$file" "$recorded" "$(git rev-parse "HEAD:$dir/$file")"
+            done
+            recorded=$(sed -n "s/^- rest sha256: \([0-9a-f]\{64\}\)\$/\1/p" $dir/VENDORED.md)
+            actual=$(git ls-tree -r HEAD $dir \
+              | awk -F'\t' -v dir="$dir" -v skip="VENDORED.md $patched" '
+                  BEGIN { n = split(skip, s, " "); for (i = 1; i <= n; i++) drop[dir "/" s[i]] = 1 }
+                  !($2 in drop)' \
+              | sha256sum | cut -d' ' -f1)
+            check "the rest of $dir" "$recorded" "$actual"
+          }
+          vendored vendor/saorsa-core "src/client_routing.rs src/dht/core_engine.rs src/dht_network_manager.rs src/peer_record.rs"
+          vendored vendor/self_encryption "src/lib.rs src/stream_encrypt.rs src/utils.rs"
           exit $fail
 
       # ant-core's tests and devnet build darwin-node at one revision, which
@@ -196,6 +203,12 @@ jobs:
       # as darwin-node leaves them out.
       - name: Vendored saorsa-core
         run: cargo test --locked -p saorsa-core --lib
+
+      # vendor/self_encryption's own tests, under this repository's Cargo.lock
+      # too: among them, that its u64 chunk layout is crates.io's usize layout
+      # and that stream_encrypt_u64 gives what stream_encrypt gives.
+      - name: Vendored self_encryption
+        run: cargo test --locked -p self_encryption
 
       # vendor/ant-protocol's payment tests, below, start Anvil. Pinned, as
       # test.yml pins it.

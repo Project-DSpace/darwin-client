@@ -11,10 +11,11 @@
 use crate::{
     encrypt::encrypt_chunk,
     shrink_data_map,
-    utils::{get_num_chunks, get_pad_key_and_nonce, get_start_end_positions},
+    utils::{get_num_chunks_u64, get_pad_key_and_nonce, get_start_end_positions_u64},
     ChunkInfo, DataMap, EncryptedChunk, Error, Result,
 };
 use bytes::Bytes;
+use std::convert::TryFrom;
 use xor_name::XorName;
 
 /// Internal return type for the streaming encryption processing.
@@ -76,7 +77,7 @@ pub struct EncryptionStream<I> {
     /// Input data iterator
     data_iter: I,
     /// Total expected data size
-    data_size: usize,
+    data_size: u64,
     /// Buffer for accumulating data into complete chunks
     buffer: Vec<u8>,
     /// Number of chunks processed so far
@@ -141,15 +142,20 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    fn new(data_size: usize, data_iter: I) -> Result<Self> {
-        if data_size < crate::MIN_ENCRYPTABLE_BYTES {
+    fn new(data_size: u64, data_iter: I) -> Result<Self> {
+        if data_size < crate::MIN_ENCRYPTABLE_BYTES as u64 {
             return Err(Error::Generic(format!(
                 "File too small for self-encryption! Required size at least {}",
                 crate::MIN_ENCRYPTABLE_BYTES
             )));
         }
 
-        let total_chunks = get_num_chunks(data_size);
+        let total_chunks = get_num_chunks_u64(data_size, crate::MAX_CHUNK_SIZE);
+        let total_chunks = usize::try_from(total_chunks).map_err(|_| {
+            Error::Generic(format!(
+                "{total_chunks} chunks for {data_size} bytes do not fit usize on this target"
+            ))
+        })?;
         if total_chunks < 3 {
             return Err(Error::Generic(
                 "File must be large enough to generate at least 3 chunks".to_string(),
@@ -162,9 +168,9 @@ where
             buffer: Vec::new(),
             chunks_processed: 0,
             total_chunks,
-            src_hashes: vec![None; total_chunks],
+            src_hashes: chunk_table(total_chunks)?,
             deferred_chunks: [None, None],
-            chunk_infos: vec![None; total_chunks],
+            chunk_infos: chunk_table(total_chunks)?,
             input_complete: false,
             is_complete: false,
             final_datamap: None,
@@ -177,11 +183,12 @@ where
     fn try_process_chunks(&mut self) -> Result<Option<ChunkOrDataMap>> {
         while self.chunks_processed < self.total_chunks {
             let chunk_index = self.chunks_processed;
-            let (chunk_start, chunk_end) = get_start_end_positions(self.data_size, chunk_index);
-            let chunk_size = chunk_end - chunk_start;
+            let (chunk_start, chunk_end) = get_start_end_positions_u64(self.data_size, chunk_index);
+            let chunk_size = buffer_length(chunk_end - chunk_start)?;
 
             // Check if we have enough data for this chunk
-            let buffer_start = chunk_start.saturating_sub(self.get_processed_bytes());
+            let buffer_start =
+                buffer_length(chunk_start.saturating_sub(self.get_processed_bytes()))?;
 
             if self.buffer.len() >= buffer_start + chunk_size || self.input_complete {
                 // We can process this chunk
@@ -271,10 +278,10 @@ where
     }
 
     /// Calculate how many bytes we've processed so far
-    fn get_processed_bytes(&self) -> usize {
+    fn get_processed_bytes(&self) -> u64 {
         let mut processed = 0;
         for i in 0..self.chunks_processed {
-            let (start, end) = get_start_end_positions(self.data_size, i);
+            let (start, end) = get_start_end_positions_u64(self.data_size, i);
             processed += end - start;
         }
         processed
@@ -704,7 +711,38 @@ pub fn stream_encrypt<I>(data_size: usize, data_iter: I) -> Result<EncryptionStr
 where
     I: Iterator<Item = Bytes>,
 {
+    stream_encrypt_u64(data_size as u64, data_iter)
+}
+
+/// [`stream_encrypt`] with the data size as a `u64`, so that a target whose `usize` has
+/// 32 bits (such as `wasm32`) can encrypt data of 4 GiB or more. The name gives the one
+/// difference: the encrypted chunks and the `DataMap` are those [`stream_encrypt`] gives for
+/// the same data.
+///
+/// Returns an error, and does not abort, when the chunk count of `data_size` does not fit
+/// `usize` or the tables of that many chunks cannot be allocated.
+pub fn stream_encrypt_u64<I>(data_size: u64, data_iter: I) -> Result<EncryptionStream<I>>
+where
+    I: Iterator<Item = Bytes>,
+{
     EncryptionStream::new(data_size, data_iter)
+}
+
+/// A table with an empty entry for each of `len` chunks, or an error when it cannot be
+/// allocated.
+fn chunk_table<T: Clone>(len: usize) -> Result<Vec<Option<T>>> {
+    let mut table = Vec::new();
+    table.try_reserve_exact(len).map_err(|error| {
+        Error::Generic(format!("Cannot allocate a table of {len} chunks: {error}"))
+    })?;
+    table.resize(len, None);
+    Ok(table)
+}
+
+/// A chunk's size, or an offset into the buffer of data not yet cut into chunks, as a `usize`.
+fn buffer_length(bytes: u64) -> Result<usize> {
+    usize::try_from(bytes)
+        .map_err(|_| Error::Generic(format!("{bytes} bytes do not fit usize on this target")))
 }
 
 #[cfg(test)]
@@ -877,5 +915,53 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Every encrypted chunk, in order, and the serialized DataMap of a stream.
+    fn encrypt_all<I>(mut stream: EncryptionStream<I>) -> Result<(Vec<(XorName, Bytes)>, Vec<u8>)>
+    where
+        I: Iterator<Item = Bytes>,
+    {
+        let chunks = stream.chunks().collect::<Result<Vec<_>>>()?;
+        let data_map = stream
+            .into_datamap()
+            .ok_or_else(|| Error::Generic("no DataMap".to_string()))?;
+        Ok((chunks, crate::serialize(&data_map)?))
+    }
+
+    #[test]
+    fn stream_encrypt_u64_gives_what_stream_encrypt_gives() -> Result<()> {
+        for data_size in [3, 1024, 50_000, 3 * crate::MAX_CHUNK_SIZE + 1] {
+            let data = random_bytes(data_size);
+            let pieces = || data.chunks(8192).map(Bytes::copy_from_slice);
+            assert_eq!(
+                encrypt_all(stream_encrypt_u64(data_size as u64, pieces())?)?,
+                encrypt_all(stream_encrypt(data_size, pieces())?)?,
+                "{data_size} bytes"
+            );
+        }
+        for data_size in [0, 2] {
+            let refused = |result: Result<EncryptionStream<std::iter::Empty<Bytes>>>| {
+                result.err().map(|error| error.to_string())
+            };
+            let refusal = refused(stream_encrypt(data_size, std::iter::empty()));
+            assert!(refusal.is_some(), "{data_size} bytes");
+            assert_eq!(
+                refused(stream_encrypt_u64(data_size as u64, std::iter::empty())),
+                refusal
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_tables_that_cannot_be_allocated_are_an_error() {
+        let Err(refused) = chunk_table::<XorName>(usize::MAX) else {
+            panic!("a table of usize::MAX chunks was allocated");
+        };
+        assert!(
+            refused.to_string().contains("Cannot allocate a table of"),
+            "{refused}"
+        );
     }
 }

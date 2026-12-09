@@ -114,7 +114,7 @@ pub use self::{
     data_map_index::DataMapIndex,
     error::{Error, Result},
     stream_decrypt::{streaming_decrypt, streaming_decrypt_with_batch_size, DecryptionStream},
-    stream_encrypt::{stream_encrypt, ChunkStream, EncryptionStream},
+    stream_encrypt::{stream_encrypt, stream_encrypt_u64, ChunkStream, EncryptionStream},
 };
 use bytes::Bytes;
 use std::{collections::HashMap, sync::LazyLock};
