@@ -995,7 +995,10 @@ mod tests {
             let data = Bytes::from((0..size).map(|i| (i * 31 % 251) as u8).collect::<Vec<_>>());
             let pieces = || data.chunks(65_536).map(Bytes::copy_from_slice);
             for (entry, stream) in [
-                ("stream_encrypt_u64", stream_encrypt_u64(size as u64, pieces())?),
+                (
+                    "stream_encrypt_u64",
+                    stream_encrypt_u64(size as u64, pieces())?,
+                ),
                 ("stream_encrypt", stream_encrypt(size, pieces())?),
             ] {
                 let (chunks, data_map) = encrypt_all(stream)?;
