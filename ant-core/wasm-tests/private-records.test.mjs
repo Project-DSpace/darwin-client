@@ -144,4 +144,15 @@ test("recordsPart writes the records body of the pieces a private upload sends",
   assert.throws(() => recordsPart([dataMap]), /piece 1 of the records body is exactly a data map/);
   assert.throws(() => recordsPart([...pieces, dataMap]), /piece 4 of the records body is exactly a data map/);
   assert.throws(() => recordsPart([pieces[0], new Uint8Array(0)]), /piece 2 is 0 bytes; a piece is 1 to \d+ bytes/);
+  assert.throws(
+    () => recordsPart([new Uint8Array(4194305)]),
+    /piece 1 is 4194305 bytes; a piece is 1 to 4194304 bytes/,
+  );
+  // A piece of 2 GiB is refused for its length before it is copied into WASM
+  // memory, which cannot hold it, and WASM still writes a body after it.
+  assert.throws(
+    () => recordsPart([pieces[0], new Uint8Array(2 ** 31)]),
+    /piece 2 is 2147483648 bytes; a piece is 1 to 4194304 bytes/,
+  );
+  assert.deepEqual(recordsPart(pieces), body);
 });

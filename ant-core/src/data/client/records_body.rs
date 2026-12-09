@@ -126,7 +126,11 @@ fn read_up_to<R: Read>(reader: &mut R, buffer: &mut [u8]) -> std::io::Result<usi
     Ok(read)
 }
 
-fn check_length(number: usize, length: usize) -> Result<()> {
+/// Refuse piece `number` (from 1) unless its `length` is 1 to
+/// [`MAX_CHUNK_SIZE`](ant_protocol::MAX_CHUNK_SIZE) bytes. The browser build
+/// checks the length of each piece a page gives before it copies that piece
+/// into WASM memory ([`crate::browser::records_part`]).
+pub(crate) fn check_length(number: usize, length: usize) -> Result<()> {
     if length == 0 || length > ant_protocol::MAX_CHUNK_SIZE {
         return Err(wrong_length(number, length));
     }

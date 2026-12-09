@@ -335,16 +335,41 @@ pub fn reveal_record(record: &str, data_map: &[u8], salt: &[u8]) -> Result<Strin
 /// as it refuses an empty piece and a piece of more than
 /// [`ant_protocol::MAX_CHUNK_SIZE`] bytes. The error names the piece by its
 /// number in `pieces`, from 1, and no bytes are returned. No pieces give no
-/// bytes.
+/// bytes. A body larger than the memory available gives an error.
 pub fn records_part<P: AsRef<[u8]>>(
     pieces: impl IntoIterator<Item = P>,
 ) -> Result<Vec<u8>, BrowserError> {
-    let mut body = Vec::new();
-    crate::data::write_records_body(&mut body, pieces).map_err(|error| match error {
+    let mut body = RecordsBody(Vec::new());
+    crate::data::write_records_body(&mut body, pieces).map_err(records_error)?;
+    Ok(body.0)
+}
+
+/// A records body as [`records_part`] writes it. Memory for each write is
+/// reserved before its bytes are copied, so a body larger than the memory
+/// available gives an error, not an abort.
+struct RecordsBody(Vec<u8>);
+
+impl std::io::Write for RecordsBody {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .try_reserve(bytes.len())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The browser error for an error from the records body's writer, with the
+/// writer's reason as it is.
+fn records_error(error: crate::data::error::Error) -> BrowserError {
+    match error {
         crate::data::error::Error::InvalidData(reason) => BrowserError::Invalid(reason),
         other => BrowserError::Invalid(other.to_string()),
-    })?;
-    Ok(body)
+    }
 }
 
 /// The data map an envelope's payment record gives, in the bytes
@@ -1209,8 +1234,15 @@ mod wasm {
     /// are returned. An empty array gives an empty `Uint8Array`.
     #[wasm_bindgen(js_name = recordsPart)]
     pub fn records_part_wasm(pieces: Vec<Uint8Array>) -> Result<Uint8Array, JsValue> {
-        let body = super::records_part(pieces.iter().map(Uint8Array::to_vec))
-            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let to_js = |error: super::BrowserError| JsValue::from_str(&error.to_string());
+        // The length of each piece is checked before any piece is copied
+        // into WASM memory, so a piece the writer refuses for its length is
+        // never copied.
+        for (index, piece) in pieces.iter().enumerate() {
+            crate::data::client::records_body::check_length(index + 1, piece.length() as usize)
+                .map_err(|error| to_js(super::records_error(error)))?;
+        }
+        let body = super::records_part(pieces.iter().map(Uint8Array::to_vec)).map_err(to_js)?;
         Ok(Uint8Array::from(body.as_slice()))
     }
 
