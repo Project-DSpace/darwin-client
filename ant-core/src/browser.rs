@@ -44,10 +44,10 @@ use std::collections::HashSet;
 /// increases with the chunk count only: self_encryption allocates its chunk
 /// tables at the start and refuses a size whose tables cannot be allocated, and
 /// the encryptor adds a description of each record it makes, about 100 bytes.
-/// The staged public upload of its output keeps this limit. Downloads are not
-/// limited by this constant either: a complete download needs one buffer of the
-/// file's size, while `pipeTo` and range reads hold a bounded amount of
-/// plaintext.
+/// The staged public upload refuses its output for a file of more than this
+/// limit. Downloads are not limited by this constant either: a complete
+/// download needs one buffer of the file's size, while `pipeTo` and range
+/// reads hold a bounded amount of plaintext.
 pub const MAX_BROWSER_FILE_BYTES: usize = 1_000_000_000;
 
 /// Refuses a public file of more than [`MAX_BROWSER_FILE_BYTES`], the limit of
