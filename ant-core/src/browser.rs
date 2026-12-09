@@ -1240,18 +1240,24 @@ mod wasm {
         // copied into WASM memory, so a piece refused for its length is never
         // copied. That refusal ends the pieces the writer gets and is held in
         // `refused`; the writer has accepted every piece before it. When the
-        // writer refuses an earlier piece, no later piece is looked at.
+        // writer refuses an earlier piece, no later piece is looked at. The
+        // iterator is fused, so after that refusal it gives nothing more,
+        // however it is read.
         let mut refused = None;
-        let copied = pieces.iter().enumerate().map_while(|(index, piece)| {
-            let length = piece.length() as usize;
-            match crate::data::client::records_body::check_length(index + 1, length) {
-                Ok(()) => Some(piece.to_vec()),
-                Err(error) => {
-                    refused = Some(error);
-                    None
+        let copied = pieces
+            .iter()
+            .enumerate()
+            .map_while(|(index, piece)| {
+                let length = piece.length() as usize;
+                match crate::data::client::records_body::check_length(index + 1, length) {
+                    Ok(()) => Some(piece.to_vec()),
+                    Err(error) => {
+                        refused = Some(error);
+                        None
+                    }
                 }
-            }
-        });
+            })
+            .fuse();
         let written = super::records_part(copied);
         if let Some(error) = refused {
             return Err(to_js(super::records_error(error)));
