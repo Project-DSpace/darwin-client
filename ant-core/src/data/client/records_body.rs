@@ -58,6 +58,10 @@ pub fn write_records_body<W: Write, P: AsRef<[u8]>>(
 /// over [`MAX_CHUNK_SIZE`](ant_protocol::MAX_CHUNK_SIZE), or holds a piece
 /// that is exactly a data map. No piece after a refused one is read. Errors
 /// from reading and from `piece` are returned as they are.
+///
+/// Only a native upload reads a body; the browser build only writes one
+/// ([`crate::browser::records_part`]).
+#[cfg_attr(not(feature = "native"), allow(dead_code))]
 pub(crate) fn read_records_body<R: Read>(
     mut reader: R,
     mut piece: impl FnMut(&[u8]) -> Result<()>,

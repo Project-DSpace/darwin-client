@@ -323,6 +323,30 @@ pub fn reveal_record(record: &str, data_map: &[u8], salt: &[u8]) -> Result<Strin
         .map_err(|error| BrowserError::Record(error.to_string()))
 }
 
+/// The records body of `pieces`, in the order given, as
+/// [`crate::data::write_records_body`] writes it: for each piece, its length
+/// as a 4-byte big-endian number, then its bytes. The bodies of consecutive
+/// groups of pieces, joined in order, are the body of all those pieces, so a
+/// page writes the body of a large file a few pieces at a time.
+///
+/// For a private file encrypted with `BrowserFileEncryptor`, the pieces are
+/// the contents of its records before the last one. The last record, the
+/// public data-map record, is exactly a data map, and the writer refuses it,
+/// as it refuses an empty piece and a piece of more than
+/// [`ant_protocol::MAX_CHUNK_SIZE`] bytes. The error names the piece by its
+/// number in `pieces`, from 1, and no bytes are returned. No pieces give no
+/// bytes.
+pub fn records_part<P: AsRef<[u8]>>(
+    pieces: impl IntoIterator<Item = P>,
+) -> Result<Vec<u8>, BrowserError> {
+    let mut body = Vec::new();
+    crate::data::write_records_body(&mut body, pieces).map_err(|error| match error {
+        crate::data::error::Error::InvalidData(reason) => BrowserError::Invalid(reason),
+        other => BrowserError::Invalid(other.to_string()),
+    })?;
+    Ok(body)
+}
+
 /// The data map an envelope's payment record gives, in the bytes
 /// [`ant_listings::encode_data_map`] writes (what `downloadPrivateFile`
 /// takes): the envelope's own data map, or the revealed one of a private
@@ -1174,6 +1198,22 @@ mod wasm {
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
+    /// The records body of `pieces`, in order, as one `Uint8Array`: for
+    /// each piece, its length as 4 big-endian bytes, then its bytes. To send
+    /// a private file encrypted with `BrowserFileEncryptor`, a page gives
+    /// the contents of its records before the last one, a few at a time,
+    /// and appends each result to the body in order. The last record, the
+    /// public data-map record, is not given: it is refused, as are an empty
+    /// piece and a piece of more than 4194304 bytes (MAX_CHUNK_SIZE). The
+    /// error names the piece by its number in `pieces`, from 1, and no bytes
+    /// are returned. An empty array gives an empty `Uint8Array`.
+    #[wasm_bindgen(js_name = recordsPart)]
+    pub fn records_part_wasm(pieces: Vec<Uint8Array>) -> Result<Uint8Array, JsValue> {
+        let body = super::records_part(pieces.iter().map(Uint8Array::to_vec))
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        Ok(Uint8Array::from(body.as_slice()))
+    }
+
     /// The canonical data-map bytes an envelope's payment record (hex text)
     /// gives, for `downloadPrivateFile`: the envelope's own data map, or the
     /// revealed one of a private file. A private file's record that is not
@@ -1487,6 +1527,33 @@ mod tests {
             record_data_map(&readable.to_hex().expect("hex")).expect("data map"),
             data_map
         );
+    }
+
+    #[test]
+    fn records_part_is_the_records_body_writers_bytes() {
+        let encrypted = encrypt_public_file(&fixture()).expect("encrypt fixture");
+        let (data_map, pieces) = encrypted.records.split_last().expect("records");
+        let pieces = pieces
+            .iter()
+            .map(|record| record.content.as_slice())
+            .collect::<Vec<_>>();
+        let mut body = Vec::new();
+        crate::data::write_records_body(&mut body, &pieces).expect("records body");
+        assert_eq!(records_part(&pieces).expect("records part"), body);
+
+        // The last record, the public data-map record, is refused, alone and
+        // after the pieces, by its number in the call.
+        let after = [pieces.as_slice(), &[data_map.content.as_slice()]].concat();
+        for (part, number) in [(vec![data_map.content.as_slice()], 1), (after, pieces.len() + 1)] {
+            let refused = records_part(&part).unwrap_err();
+            assert!(
+                matches!(&refused, BrowserError::Invalid(message)
+                    if message.starts_with(&format!(
+                        "piece {number} of the records body is exactly a data map"
+                    ))),
+                "{refused}"
+            );
+        }
     }
 
     /// The native half of a check that the browser build's

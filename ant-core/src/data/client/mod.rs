@@ -52,7 +52,6 @@ pub mod occupied;
 pub mod payment;
 pub mod pointer;
 pub mod quote;
-#[cfg(feature = "native")]
 pub(crate) mod records_body;
 pub mod root_payment;
 #[cfg(feature = "native")]

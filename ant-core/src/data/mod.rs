@@ -85,7 +85,6 @@ pub use client::pointer::{
     FinalState, FinalityStatus, PointerController, PointerFinality, PointerTransfer, SeedState,
     SeedsView,
 };
-#[cfg(feature = "native")]
 pub use client::records_body::write_records_body;
 pub use client::upload::{MerkleUploadPayment, UploadPayment};
 #[cfg(feature = "native")]

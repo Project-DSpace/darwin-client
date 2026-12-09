@@ -6,6 +6,7 @@ import {
   decryptPublicFile,
   encryptPublicFile,
   recordDataMap,
+  recordsPart,
   revealRecord,
   saltedHash,
 } from "./pkg/ant_core.js";
@@ -74,14 +75,22 @@ test("saltedHash and revealRecord give the listings format's golden bytes", () =
   assert.throws(() => saltedHash(SALT, concat(fromHex(DATA_MAP), new Uint8Array([0]))), /DataMap serialization failed/);
 });
 
-test("a private file encrypted on the device keeps its last record as its data map", () => {
-  const content = new TextEncoder().encode("browser whole-file fixture\n".repeat(160));
+const FIXTURE = new TextEncoder().encode("browser whole-file fixture\n".repeat(160));
+
+// Every record BrowserFileEncryptor gives for `content`, in order.
+const encryptedRecords = content => {
   const encryptor = new BrowserFileEncryptor(content.length, (offset, length) => content.slice(offset, offset + length));
   const records = [];
   for (let record = encryptor.nextRecord(); record !== undefined; record = encryptor.nextRecord()) {
     records.push(record);
   }
   encryptor.free();
+  return records;
+};
+
+test("a private file encrypted on the device keeps its last record as its data map", () => {
+  const content = FIXTURE;
+  const records = encryptedRecords(content);
   // The last record is the public data-map record: a private upload keeps its
   // content as the data map and sends only the pieces before it.
   const dataMap = records.at(-1).content;
@@ -102,4 +111,37 @@ test("a private file encrypted on the device keeps its last record as its data m
   const opened = recordDataMap(revealed);
   assert.deepEqual(opened, dataMap);
   assert.deepEqual(decryptPublicFile(opened, pieces.map(piece => piece.content)), content);
+});
+
+// A records body built here, not by the core: for each piece, its length as 4
+// big-endian bytes, then its bytes.
+const recordsBody = pieces =>
+  concat(
+    ...pieces.flatMap(piece => {
+      const length = new Uint8Array(4);
+      new DataView(length.buffer).setUint32(0, piece.length, false);
+      return [length, piece];
+    }),
+  );
+
+test("recordsPart writes the records body of the pieces a private upload sends", () => {
+  const records = encryptedRecords(FIXTURE).map(record => record.content);
+  const dataMap = records.at(-1);
+  const pieces = records.slice(0, -1);
+  assert.equal(pieces.length, 3);
+
+  const body = recordsPart(pieces);
+  assert.ok(body instanceof Uint8Array);
+  assert.deepEqual(body, recordsBody(pieces));
+  // A body written in parts: the parts joined in order are the whole body.
+  assert.deepEqual(concat(recordsPart(pieces.slice(0, 1)), recordsPart(pieces.slice(1))), body);
+  const none = recordsPart([]);
+  assert.ok(none instanceof Uint8Array);
+  assert.equal(none.length, 0);
+
+  // The last record, the public data-map record, is refused alone and after
+  // valid pieces; the error names the piece by its number in the call.
+  assert.throws(() => recordsPart([dataMap]), /piece 1 of the records body is exactly a data map/);
+  assert.throws(() => recordsPart([...pieces, dataMap]), /piece 4 of the records body is exactly a data map/);
+  assert.throws(() => recordsPart([pieces[0], new Uint8Array(0)]), /piece 2 is 0 bytes; a piece is 1 to \d+ bytes/);
 });
