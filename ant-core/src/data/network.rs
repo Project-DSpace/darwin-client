@@ -1362,17 +1362,17 @@ mod tests {
     }
 
     #[test]
-    fn a_read_asks_nine_of_the_sixteen_bundled_seeds_on_each_transport() {
+    fn a_read_asks_nine_of_the_twelve_bundled_seeds_on_each_transport() {
         let seeds = crate::network_defaults::bundled_bootstrap_seeds().unwrap();
         let webrtc: Vec<MultiAddr> = seeds.webrtc.iter().map(|s| s.parse().unwrap()).collect();
-        assert_eq!(nearest_first(&seeds.quic, &[0; 32]).len(), 16);
+        assert_eq!(nearest_first(&seeds.quic, &[0; 32]).len(), 12);
         let local = PeerId::from_bytes([0xff; 32]);
         let ids = |peers: &PeerAddresses| peers.iter().map(|(peer, _)| *peer).collect::<Vec<_>>();
         for target in [[0x42; 32], [0x00; 32], [0xff; 32]] {
             let native = bootstrap_read_peers(&seeds.quic, &target, &local);
             let browser = bootstrap_read_peers(&webrtc, &target, &local);
             assert!(native.iter().all(|(_, addrs)| addrs.len() == 1));
-            // The nine of the sixteen nearest the address, in the same order
+            // The nine of the twelve nearest the address, in the same order
             // whichever transport reaches them.
             assert_eq!(ids(&native), nearest_first(&seeds.quic, &target)[..9]);
             assert_eq!(ids(&native), ids(&browser));

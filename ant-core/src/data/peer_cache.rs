@@ -151,12 +151,21 @@ pub fn select_bootstrap_peers(
     dedupe_bootstrap_peers(cached.into_iter().chain(configured))
 }
 
+/// Each entry once, in its earliest place. Two entries for one address with
+/// different peer IDs both stay: a saved entry can be out of date when a node
+/// has a new identity at its old address, and saorsa-core dials the address once
+/// and accepts the peer that either entry names. An entry without a peer ID,
+/// which accepts any peer, is left out when its address is there already.
 fn dedupe_bootstrap_peers(addrs: impl IntoIterator<Item = MultiAddr>) -> Vec<MultiAddr> {
-    let mut seen = HashSet::new();
+    let mut addresses = HashSet::new();
+    let mut entries = HashSet::new();
     let mut deduped = Vec::new();
 
     for addr in addrs {
-        if seen.insert(bootstrap_address_key(&addr)) {
+        let key = bootstrap_address_key(&addr);
+        let new_address = addresses.insert(key.clone());
+        let new_entry = entries.insert((key, addr.peer_id().copied()));
+        if new_address || (new_entry && addr.peer_id().is_some()) {
             deduped.push(addr);
         }
     }
@@ -925,6 +934,25 @@ mod tests {
         }
         // Not the same seed first every time.
         assert!(firsts.len() > 1, "{firsts:?}");
+    }
+
+    /// A saved entry with a former peer ID does not hide the configured entry
+    /// for the same address, and a configured address without a peer ID does not
+    /// turn off the check of the saved one.
+    #[test]
+    fn select_bootstrap_peers_keeps_both_peer_ids_of_one_address() {
+        let address = MultiAddr::quic(SocketAddr::new(v4(203, 0, 113, 20), FIRST_PORT));
+        let saved = address.clone().with_peer_id(peer_id(1));
+        let configured = address.clone().with_peer_id(peer_id(2));
+
+        assert_eq!(
+            select_bootstrap_peers(vec![saved.clone()], vec![configured.clone()]),
+            vec![saved.clone(), configured]
+        );
+        assert_eq!(
+            select_bootstrap_peers(vec![saved.clone()], vec![saved.clone(), address]),
+            vec![saved]
+        );
     }
 
     #[test]

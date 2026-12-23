@@ -188,12 +188,16 @@ the current network.
 where they were. Upstream's `ant` keeps its upload history in `uploads/` there; darwin's is
 `darwin-uploads/`, so neither lists or loads the other's.
 
-The seeds bundled in `darwin` are replaced only by a `darwin_bootstrap_peers.toml` in that config
-directory, and `darwin` keeps its peer cache in `darwin_client_peer_cache.json` in the data
+`darwin` reads starting peers of your own only from a `darwin_bootstrap_peers.toml` in that config
+directory. They come before the bundled ones, or replace them when the file names no node of the
+bundled list. `darwin` keeps its peer cache in `darwin_client_peer_cache.json` in the data
 directory. The `bootstrap_peers.toml` and `client_peer_cache.json` that upstream's `ant` and its
 installers leave in the same directories name upstream's network, and `darwin` never reads them.
 A seed file written for an earlier `darwin` build is read again once renamed
-`darwin_bootstrap_peers.toml`. See [Bootstrap multiaddresses and browser defaults](#bootstrap-multiaddresses-and-browser-defaults).
+`darwin_bootstrap_peers.toml`. Do not rename a file whose addresses have no peer ID
+(`/p2p/<peer-id>`), as in the first builds: `darwin` uses such a file alone, without the
+bundled peers, so without saved peers it cannot join when those addresses stop. For this network, delete the file, or
+add one entry of the bundled list to it, with its peer ID. See [Bootstrap multiaddresses and browser defaults](#bootstrap-multiaddresses-and-browser-defaults).
 
 This repository has no installer or npm package for darwin: build from source or take a
 release.
@@ -278,7 +282,7 @@ A raw chunk has no data map, so it carries no envelope: no payment record, listi
 | Flag | Description |
 |------|-------------|
 | `--json` | Output structured JSON instead of human-readable text |
-| `-b, --bootstrap <ADDR>` | Bootstrap peers as QUIC multiaddresses (`/ip4/1.2.3.4/udp/10000/quic`) or `ip:port`, comma-separated or repeated. Default: the bundled seeds, unless `darwin_bootstrap_peers.toml` in the config directory names others |
+| `-b, --bootstrap <ADDR>` | Bootstrap peers as QUIC multiaddresses (`/ip4/1.2.3.4/udp/10000/quic`) or `ip:port`, comma-separated or repeated. Given here, they are used alone. Default: the bundled starting peers, after those of a `darwin_bootstrap_peers.toml` in the config directory (alone, if that file names no node of the bundled list) |
 | `--devnet-manifest <PATH>` | Path to devnet manifest JSON file |
 | `--allow-loopback` | Allow loopback connections (required for local devnet) |
 | `--timeout-secs <N>` | Network operation timeout in seconds (default: 60) |
@@ -806,9 +810,11 @@ take the patch's place, for `ant-core` or for any other crate in your build that
 
 The second puts `vendor/saorsa-core`, the network library saorsa-core 0.30.0 as darwin-node
 vendors it, in place of the crates.io release, so that the client dials a peer's verified direct
-address before its relay (see [Bootstrap multiaddresses and browser
+address before its relay, and accepts a starting peer only when the node that answers proves the
+peer ID in its address (see [Bootstrap multiaddresses and browser
 defaults](#bootstrap-multiaddresses-and-browser-defaults)). Without it, `ant-core` still
-compiles, and dials a relay first, as upstream's does. Releases up to `v0.3.11+ds.10` have no
+compiles, but it dials a relay first, as upstream's does, and **it does not check the identity of a
+starting peer**: it accepts any node that answers at that address. Releases up to `v0.3.11+ds.10` have no
 `vendor/saorsa-core`: with one of those, leave the `saorsa-core` line out.
 
 A project that enables `ant-core`'s `devnet` feature also repeats this repository's
@@ -1190,8 +1196,9 @@ it; `cargo test -p ant-core --features test-utils --test e2e -- refusals` runs
 one group (`storage`, `envelopes`, `refusals`, `pointers`, `committed`). CI runs every test target:
 `scripts/test-targets.py` lists where each one runs, or why it is skipped, and
 `scripts/darwin-node-pin.py` checks that the darwin-node revision is pinned
-alike everywhere and that `vendor/ant-protocol` and `vendor/saorsa-core` are
-darwin-node's copies at it. Before a
+alike everywhere, that `vendor/ant-protocol` and `vendor/saorsa-core` are
+darwin-node's copies at it, and that `ant-core/resources/bootstrap_peers.toml`
+is darwin-node's `resources/bootstrap_peers.toml` at it. Before a
 client release is published, its `--release` check also requires the revision to
 be on darwin-node's main and to be node release 1a's commit there or a later one:
 client release 1a's busy handling has never run against a node from before it.
@@ -1212,21 +1219,76 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 
 ## Bootstrap multiaddresses and browser defaults
 
-`ant-core/resources/bootstrap_peers.toml` is the shared release resource. Its
-`quic` list holds both nodes of every storage server (ports 10000 and 10001),
-each with its `/p2p/` peer ID. Its `webrtc` list holds every node's WebRTC
-Direct address (ports 11000 and 11001) with its certificate hash and peer ID,
-the same list as storage-viewer's `network.json`; a node's entries change when
-its identity or certificate does. A node's QUIC port is its WebRTC port minus
-1000, under the same peer ID.
+`ant-core/resources/bootstrap_peers.toml` holds the starting peers: the nodes
+that a client contacts first, to join the network. darwin-node ships the same
+file. It has three lists:
+
+| List | Entries | Form | Read by |
+|---|---|---|---|
+| `quic` | 12 | `/ip4/<ip>/udp/<port>/quic/p2p/<peer-id>` | native clients |
+| `names` | 10 | `/dns4/<host name>/udp/<port>/quic/p2p/<peer-id>` | native clients |
+| `webrtc` | 12 | `/ip4/<ip>/udp/<port>/webrtc-direct/certhash/<hash>/p2p/<peer-id>` | browser clients |
+
+`quic` and `webrtc` list the same nodes: two on each of six servers, on QUIC
+ports 10000 and 10001 and WebRTC Direct ports 11000 and 11001. A node's QUIC
+port is its WebRTC port minus 1000, under the same peer ID. A node's entries
+change when its identity does, and its `webrtc` entry also when its certificate
+does.
+
+`names` lists nodes by host name. A native client looks all names up at once
+when it resolves its starting peers, and waits 3 seconds at most for all
+answers together. It uses the first IPv4 answer that is a global unicast
+address. It leaves out a name without such an answer, and the addresses in
+`quic` remain. When a server moves, its host name gets the new address, so no
+new release of the client is necessary. A browser client looks up no names.
+
+Every entry carries a peer ID. A native client accepts a starting peer only when
+the node that answers proves that peer ID; it closes the connection to any
+other node. So a wrong DNS answer, or an address that now belongs to somebody
+else, cannot put another node in the place of a starting peer. The check is in
+`vendor/saorsa-core`: a project that takes `ant-core` without the `saorsa-core`
+patch entry compiles, but does not make this check (see
+[Rust Library API](#rust-library-api-ant-core)). A starting peer given without a
+peer ID, such as `--bootstrap 192.0.2.1:10000`, is accepted whatever its
+identity.
 
 The CLI accepts `--bootstrap /ip4/127.0.0.1/udp/10000/quic` (including optional
 `/p2p/<peer-id>`). Legacy `ip:port` arguments and a `peers = [...]` list in the
-seed file remain readable. Explicit peers take precedence over a selected
-devnet manifest, which takes precedence over a `darwin_bootstrap_peers.toml` in
-the config directory, which takes precedence over the bundled seeds. Only QUIC seeds
-are selected for native dialing. `darwin -v` logs "using N bundled bootstrap
-seed(s)" when it falls back to the bundled ones.
+seed file remain readable. The starting peers of a native client are the first
+of these that applies:
+
+1. The peers given with `--bootstrap`, alone. No name is looked up.
+2. The peers of the selected devnet manifest, alone. No name is looked up.
+3. The peers of `darwin_bootstrap_peers.toml` in the config directory, then the
+   bundled ones, when at least one entry of the file carries the peer ID of a
+   node in the bundled list.
+4. The peers of that file alone, when none of its entries does. Such a file
+   belongs to another network, so no bundled address or name is used with it. If
+   it gives no QUIC peer, the command fails.
+5. The bundled peers, when there is no such file, or it lists nothing.
+
+In cases 3 and 5, `darwin` also dials the peers saved in
+`darwin_client_peer_cache.json`, before the starting peers, and saves the peers
+that it connects to. In cases 1 and 2 it does not read or write that file. In
+case 4 it does not read or write it when at least one starting peer has a peer
+ID. When none has one (the file lists only addresses without a peer ID, or its
+other entries gave no address), the starting peers do not show which network
+they are in. `darwin` then uses the saved peers, and can connect to this network
+if it used this network before on the same computer. To prevent this, add the
+peer IDs to the addresses in the file, or give the peers with `--bootstrap`.
+
+`darwin_bootstrap_peers.toml` takes the same three lists as the bundled file,
+`names` included. In a file that you add your own nodes to, keep one bundled
+entry with its peer ID to use the bundled list too; an address of the bundled
+list without its peer ID does not count. Any other key in the file is an error.
+
+`resolve_bootstrap_multiaddrs()` returns the file's addresses first, then the
+entries from names and the bundled addresses by turns; a client dials them in a
+random order (below). Each address appears once; where it is there with
+and without a peer ID, the entry with the peer ID stays. An entry from a name is
+left out when the bundled list has its address with another peer ID. Only QUIC seeds
+are selected for native dialing. `darwin -v` logs how many addresses came from
+the file, how many are bundled and how many names gave an address.
 
 Chunk and pointer reads may also ask the bootstrap peers whose peer IDs the
 client knows (the selected QUIC seeds that carry `/p2p/<peer-id>`, or a browser
@@ -1289,8 +1351,9 @@ client dials a relay first, so it reached even a node it could reach directly
 through another node's relay, and depended on that relay staying up. A node
 behind NAT has no verified direct address, so its relay is still dialled first.
 The order is the network library's: `vendor/saorsa-core` is saorsa-core 0.30.0
-as darwin-node vendors it, changed only in this (its `VENDORED.md` says how),
-and the workspace's `[patch.crates-io]` puts it in place of the crates.io
+as darwin-node vendors it, changed in this, in the identity check of a starting
+peer and in the dial failures that a peer's newer signed address record clears
+(its `VENDORED.md` says how), and the workspace's `[patch.crates-io]` puts it in place of the crates.io
 release, for the client and for the in-process nodes of the tests and devnet.
 Its own tests pin the order. The Build workflow runs them
 (`cargo test --locked -p saorsa-core --lib`), checks the copy's files against
@@ -1319,6 +1382,7 @@ Existing socket-address APIs remain available. `network_defaults::browser_mainne
 identity (chain 4663, the DARWIN token and vault) and the bundled RPC URL,
 without connecting to any network.
 
-To change the seeds, edit the TOML resource, commit it, and rebuild the WASM
-artifact for browser apps that use these defaults.
+To change the seeds, edit the TOML resource in darwin-node and here, byte for
+byte the same (`scripts/darwin-node-pin.py --vendored` compares them), commit it,
+and rebuild the WASM artifact for browser apps that use these defaults.
 See [ADR-0005](docs/adr/ADR-0005-bootstrap-multiaddresses.md).

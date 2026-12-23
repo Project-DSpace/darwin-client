@@ -1,11 +1,15 @@
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use alloy::network::EthereumWallet;
 use alloy::signers::{local::PrivateKeySigner, Signer};
+use ant_protocol::transport::PeerId;
 
 use crate::data::{CustomNetwork, DevnetManifest, EvmAddress, EvmNetwork, MultiAddr, Wallet};
 use crate::error::{Error, Result};
+use crate::network_defaults::{BootstrapSeeds, NamedSeed};
 
 /// Returns the platform-appropriate data directory for ant.
 ///
@@ -60,10 +64,12 @@ pub fn log_dir() -> Result<PathBuf> {
     }
 }
 
-/// The file in the config directory whose seeds replace the ones bundled in
-/// the binary. It is darwin's own: Autonomi's `ant` and its installers keep
-/// their network's seeds in `bootstrap_peers.toml` in the same directory,
-/// which is never read, so a machine that also has `ant` keeps darwin's seeds.
+/// The file in the config directory whose seeds come before the ones bundled
+/// in the binary, or replace them when the file names no node of the bundled
+/// list ([`resolve_bootstrap_multiaddrs`]). It is darwin's own: Autonomi's
+/// `ant` and its installers keep their network's seeds in
+/// `bootstrap_peers.toml` in the same directory, which is never read, so a
+/// machine that also has `ant` keeps darwin's seeds.
 pub const DARWIN_BOOTSTRAP_PEERS_FILE: &str = "darwin_bootstrap_peers.toml";
 
 /// Loads bootstrap peers from [`DARWIN_BOOTSTRAP_PEERS_FILE`] in the config
@@ -85,35 +91,60 @@ pub fn load_bootstrap_multiaddrs() -> Result<Option<Vec<MultiAddr>>> {
 
 /// [`load_bootstrap_multiaddrs`] from the config directory `dir`: the QUIC
 /// seeds of its [`DARWIN_BOOTSTRAP_PEERS_FILE`], or `None` when there is no
-/// such file or it names none. A `bootstrap_peers.toml` there is not read.
+/// such file or it lists none. Its `names` are not looked up here. A
+/// `bootstrap_peers.toml` there is not read.
 pub fn load_bootstrap_multiaddrs_in(dir: &Path) -> Result<Option<Vec<MultiAddr>>> {
+    Ok(load_bootstrap_seeds_in(dir)?
+        .map(|seeds| seeds.quic)
+        .filter(|quic| !quic.is_empty()))
+}
+
+/// Every list of [`DARWIN_BOOTSTRAP_PEERS_FILE`] in the config directory
+/// `dir`, or `None` when there is no such file.
+fn load_bootstrap_seeds_in(dir: &Path) -> Result<Option<BootstrapSeeds>> {
     let path = dir.join(DARWIN_BOOTSTRAP_PEERS_FILE);
     if !path.exists() {
         return Ok(None);
     }
-    let seeds = crate::network_defaults::parse_bootstrap_seeds(&std::fs::read_to_string(path)?)
-        .map_err(|e| Error::BootstrapConfigParse(e.to_string()))?;
-    Ok((!seeds.quic.is_empty()).then_some(seeds.quic))
+    crate::network_defaults::parse_bootstrap_seeds(&std::fs::read_to_string(path)?)
+        .map(Some)
+        .map_err(|e| Error::BootstrapConfigParse(e.to_string()))
 }
 
 /// Resolve native QUIC bootstrap addresses without losing peer identity suffixes.
-/// Explicit input and selected manifests are authoritative; neither falls back.
-/// With neither, [`DARWIN_BOOTSTRAP_PEERS_FILE`] in the config directory wins,
-/// and the seeds bundled into the binary stand in when there is no such file.
+/// Explicit input and selected manifests are authoritative; neither falls back,
+/// and neither looks up a name.
+///
+/// With neither, the seeds bundled into the binary are used, after those of
+/// [`DARWIN_BOOTSTRAP_PEERS_FILE`] in the config directory when there is one.
+/// A file none of whose entries carries the peer ID of a node in the bundled
+/// list belongs to another network: it is used alone, and resolution fails when
+/// it gives no native peer. The order is the file's addresses, then the entries
+/// that `names` gave and the bundled addresses by turns; each address appears
+/// once.
+///
+/// The names are looked up on threads of their own, and this function waits for
+/// their answers for 3 seconds at most. A name without an answer is left out.
 pub fn resolve_bootstrap_multiaddrs(
     explicit: &[MultiAddr],
     manifest: Option<&DevnetManifest>,
 ) -> Result<Vec<MultiAddr>> {
-    resolve_bootstrap_multiaddrs_with(explicit, manifest, load_bootstrap_multiaddrs)
+    resolve_bootstrap_multiaddrs_with(
+        explicit,
+        manifest,
+        || load_bootstrap_seeds_in(&config_dir()?),
+        |names| look_up_names(names, NAME_LOOK_UP_TIME, system_look_up),
+    )
 }
 
 /// [`resolve_bootstrap_multiaddrs`], with the override file's seeds read by
-/// `override_file`, which is called only when there are no explicit or
-/// manifest peers.
+/// `override_file` and names looked up by `look_up`. Both are called only when
+/// there are no explicit or manifest peers.
 fn resolve_bootstrap_multiaddrs_with(
     explicit: &[MultiAddr],
     manifest: Option<&DevnetManifest>,
-    override_file: impl FnOnce() -> Result<Option<Vec<MultiAddr>>>,
+    override_file: impl FnOnce() -> Result<Option<BootstrapSeeds>>,
+    look_up: impl FnOnce(&[NamedSeed]) -> Vec<MultiAddr>,
 ) -> Result<Vec<MultiAddr>> {
     let peers = if !explicit.is_empty() {
         explicit
@@ -128,20 +159,44 @@ fn resolve_bootstrap_multiaddrs_with(
             .filter(|addr| addr.is_quic())
             .cloned()
             .collect()
-    } else if let Some(peers) = override_file()? {
-        peers
     } else {
-        // No override file: the seeds compiled into the binary. Reached only where the
-        // alternative is `NoBootstrapPeers`, so it cannot override a user's choice, and the
-        // branches above mean an explicitly selected devnet manifest still errors rather than
-        // reaching for the bundled network.
-        let seeds = crate::network_defaults::bundled_bootstrap_seeds()
+        // The branches above mean an explicitly selected devnet manifest still errors rather
+        // than reaching for the bundled network. So does another network's file that lists only
+        // browser seeds; a file that lists nothing at all counts as no file.
+        let file = override_file()?
+            .filter(|s| !(s.quic.is_empty() && s.names.is_empty() && s.webrtc.is_empty()));
+        let bundled = crate::network_defaults::bundled_bootstrap_seeds()
             .map_err(|e| Error::BootstrapConfigParse(e.to_string()))?;
+        let file_ids = file.as_ref().map(peer_ids);
+        let with_bundled = file_ids
+            .as_ref()
+            .is_none_or(|ids| !ids.is_disjoint(&peer_ids(&bundled)));
+        if file_ids.is_some_and(|ids| ids.is_empty()) {
+            // Seed files of early darwin builds look like this, and so can another network's.
+            tracing::warn!(
+                "No entry of {DARWIN_BOOTSTRAP_PEERS_FILE} has a peer ID, so it is used without \
+                 the bundled seeds. To use the bundled seeds, delete the file or add one of them \
+                 to it with its peer ID"
+            );
+        }
+        let (configured, mut names) = file
+            .map(|seeds| (seeds.quic, seeds.names))
+            .unwrap_or_default();
+        let mut built_in = Vec::new();
+        if with_bundled {
+            names.extend(bundled.names);
+            built_in = bundled.quic;
+        }
+        let named = look_up(&names);
         tracing::info!(
-            "No bootstrap config file; using {} bundled bootstrap seed(s)",
-            seeds.quic.len()
+            "Bootstrap seeds: {} address(es) from {DARWIN_BOOTSTRAP_PEERS_FILE}, {} bundled \
+             address(es), {} of {} name(s) with an answer",
+            configured.len(),
+            built_in.len(),
+            named.len(),
+            names.len()
         );
-        seeds.quic
+        in_dial_order(configured, named, built_in)
     };
     if peers.is_empty() {
         return Err(Error::NoBootstrapPeers);
@@ -149,15 +204,167 @@ fn resolve_bootstrap_multiaddrs_with(
     Ok(peers)
 }
 
+/// The peer IDs of the nodes `seeds` lists, on any transport.
+fn peer_ids(seeds: &BootstrapSeeds) -> HashSet<PeerId> {
+    let webrtc = seeds.webrtc.iter().filter_map(|seed| {
+        let address: MultiAddr = seed.parse().ok()?;
+        address.peer_id().copied()
+    });
+    let quic = seeds.quic.iter().filter_map(|s| s.peer_id().copied());
+    let names = seeds.names.iter().map(|named| named.peer_id);
+    quic.chain(names).chain(webrtc).collect()
+}
+
+/// The configured addresses as given, then the entries from names and the
+/// built-in addresses by turns, so that the first dials reach more than one
+/// network. One address appears once: where it is there both with and without a
+/// peer ID, the entry with the peer ID stays, in the earlier place.
+///
+/// An entry from a name at a `built_in` address with another peer ID is left
+/// out: the name's answer is wrong, or newer than this program. Were it used, it
+/// would take the place of the built-in entry, and the node at that address
+/// would be refused. A configured address stays as given.
+fn in_dial_order(
+    configured: Vec<MultiAddr>,
+    named: Vec<MultiAddr>,
+    built_in: Vec<MultiAddr>,
+) -> Vec<MultiAddr> {
+    let contradicts = |named: &MultiAddr| {
+        built_in.iter().any(|known| {
+            known.socket_addr() == named.socket_addr() && known.peer_id() != named.peer_id()
+        })
+    };
+    let named: Vec<MultiAddr> = named
+        .into_iter()
+        .filter(|named| !contradicts(named))
+        .collect();
+    let mut entries = configured;
+    let (mut named, mut built_in) = (named.into_iter(), built_in.into_iter());
+    loop {
+        let turn = [named.next(), built_in.next()];
+        if turn.iter().all(Option::is_none) {
+            break;
+        }
+        entries.extend(turn.into_iter().flatten());
+    }
+    let mut peers: Vec<MultiAddr> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match peers
+            .iter_mut()
+            .find(|kept| kept.socket_addr() == entry.socket_addr())
+        {
+            None => peers.push(entry),
+            Some(kept) => {
+                if kept.peer_id().is_none() {
+                    *kept = entry;
+                }
+            }
+        }
+    }
+    peers
+}
+
+/// How long [`resolve_bootstrap_multiaddrs`] waits for the answers of all
+/// names together.
+const NAME_LOOK_UP_TIME: Duration = Duration::from_secs(3);
+
+/// The addresses the operating system's resolver gives for `host`.
+fn system_look_up(host: &str) -> Vec<IpAddr> {
+    use std::net::ToSocketAddrs as _;
+    match (host, 0).to_socket_addrs() {
+        Ok(answers) => answers.map(|answer| answer.ip()).collect(),
+        Err(error) => {
+            tracing::debug!("No address for the bootstrap name {host}: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// The address of each of `names` that `resolve` answers within `time`, with
+/// its port and peer ID, in the order of `names`. The first global unicast IPv4
+/// answer of a host name is used for all its ports.
+///
+/// Each host name is looked up on a thread of its own, all at once: a caller may
+/// be inside an async runtime, and the system's resolver can't be interrupted. A
+/// thread still waiting when `time` is up is left to end by itself, and its
+/// answer is dropped.
+fn look_up_names(
+    names: &[NamedSeed],
+    time: Duration,
+    resolve: impl Fn(&str) -> Vec<IpAddr> + Clone + Send + 'static,
+) -> Vec<MultiAddr> {
+    let deadline = Instant::now() + time;
+    let hosts: HashSet<&str> = names.iter().map(|named| named.host.as_str()).collect();
+    let (sender, answers) = std::sync::mpsc::channel();
+    for host in hosts {
+        let (host, sender, resolve) = (host.to_string(), sender.clone(), resolve.clone());
+        let started = std::thread::Builder::new()
+            .name("bootstrap-name".into())
+            .spawn(move || {
+                let ips = resolve(&host);
+                // An error means that the time is up and nobody waits.
+                let _ = sender.send((host, ips));
+            });
+        if let Err(error) = started {
+            tracing::debug!("No thread to look up a bootstrap name: {error}");
+        }
+    }
+    // Only the threads have senders now, so the wait also ends with the last answer.
+    drop(sender);
+
+    let mut found: HashMap<String, Ipv4Addr> = HashMap::new();
+    let time_left = || deadline.saturating_duration_since(Instant::now());
+    while let Ok((host, ips)) = answers.recv_timeout(time_left()) {
+        let ip = ips.into_iter().find_map(|ip| match ip {
+            IpAddr::V4(ip) if is_global_unicast(ip) => Some(ip),
+            _ => None,
+        });
+        if let Some(ip) = ip {
+            found.insert(host, ip);
+        }
+    }
+    names
+        .iter()
+        .filter_map(|named| {
+            let ip = found.get(&named.host)?;
+            let address = MultiAddr::quic(SocketAddr::from((*ip, named.port)));
+            Some(address.with_peer_id(named.peer_id))
+        })
+        .collect()
+}
+
+/// Whether `ip` is a global unicast address. Some resolvers give 0.0.0.0, a
+/// loopback or a private address for a name they block.
+fn is_global_unicast(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    let this_network = a == 0;
+    let carrier_nat = a == 100 && (64..128).contains(&b);
+    let protocol_assignment = (a, b, c) == (192, 0, 0);
+    let benchmark = a == 198 && matches!(b, 18 | 19);
+    let multicast_or_reserved = a >= 224;
+    !(this_network
+        || carrier_nat
+        || protocol_assignment
+        || benchmark
+        || multicast_or_reserved
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_documentation())
+}
+
 /// Resolve the bootstrap peers for a client connection.
 ///
-/// Priority: explicitly supplied peers (e.g. a frontend's `--bootstrap`
-/// flag) > devnet manifest peers > [`DARWIN_BOOTSTRAP_PEERS_FILE`] in the
-/// config directory > the seeds bundled into the binary. Manifest peers
-/// without a resolvable socket address are filtered out. A selected
-/// manifest is authoritative: if it yields no usable peers, resolution
-/// fails rather than falling back to the config file or the bundled
-/// seeds — a devnet run must never silently reach for mainnet peers.
+/// The peers are those of [`resolve_bootstrap_multiaddrs`], without their peer
+/// IDs: explicitly supplied peers (e.g. a frontend's `--bootstrap` flag) come
+/// before devnet manifest peers, and those before
+/// [`DARWIN_BOOTSTRAP_PEERS_FILE`] in the config directory and the seeds
+/// bundled into the binary. Manifest peers without a resolvable socket address
+/// are filtered out. A selected manifest is authoritative: if it yields no
+/// usable peers, resolution fails rather than falling back to the config file
+/// or the bundled seeds — a devnet run must never silently reach for mainnet
+/// peers. A client that connects to a bare address does not check which node
+/// answers there, so prefer [`resolve_bootstrap_multiaddrs`].
 ///
 /// # Errors
 ///
@@ -1012,15 +1219,18 @@ webrtc = [
 "#;
 
     /// A seed file Autonomi's `ant` left in the config directory is not read:
-    /// darwin keeps its 16 bundled seeds. Only darwin's own file replaces
+    /// darwin keeps its bundled seeds. Only darwin's own file can replace
     /// them, and explicit peers and a devnet manifest still come first.
     #[test]
     fn a_bootstrap_file_left_by_autonomis_ant_does_not_replace_darwins_seeds() {
         let dir = tempfile::tempdir().unwrap();
         let resolve = |explicit: &[MultiAddr], manifest: Option<&DevnetManifest>| {
-            resolve_bootstrap_multiaddrs_with(explicit, manifest, || {
-                load_bootstrap_multiaddrs_in(dir.path())
-            })
+            resolve_bootstrap_multiaddrs_with(
+                explicit,
+                manifest,
+                || load_bootstrap_seeds_in(dir.path()),
+                |_| Vec::new(),
+            )
         };
         let autonomi = crate::network_defaults::parse_bootstrap_seeds(UPSTREAM_BOOTSTRAP_PEERS)
             .unwrap()
@@ -1036,12 +1246,12 @@ webrtc = [
         let bundled = crate::network_defaults::bundled_bootstrap_seeds()
             .unwrap()
             .quic;
-        assert_eq!(bundled.len(), 16);
+        assert_eq!(bundled.len(), 12);
         let resolved = resolve(&[], None).unwrap();
         assert_eq!(resolved, bundled);
         assert!(resolved.iter().all(|seed| !autonomi.contains(seed)));
 
-        // darwin's own file still replaces the bundled seeds.
+        // darwin's own file, naming another network's node, replaces the bundled seeds.
         let own: MultiAddr = format!("/ip4/203.0.113.7/udp/10000/quic/p2p/{}", "cd".repeat(32))
             .parse()
             .unwrap();
@@ -1060,6 +1270,297 @@ webrtc = [
         );
         let manifest = test_manifest(vec!["10.0.0.2:10000".parse().unwrap()]);
         assert_eq!(resolve(&[], Some(&manifest)).unwrap(), manifest.bootstrap);
+    }
+
+    /// The bundled seeds.
+    fn bundled() -> BootstrapSeeds {
+        crate::network_defaults::bundled_bootstrap_seeds().unwrap()
+    }
+
+    /// `/ip4/<ip>/udp/<port>/quic`, with the peer ID of 32 bytes `id` unless it is 0.
+    fn address(ip: &str, port: u16, id: u8) -> MultiAddr {
+        let bare = MultiAddr::quic(SocketAddr::new(ip.parse().unwrap(), port));
+        match id {
+            0 => bare,
+            id => bare.with_peer_id(PeerId::from_bytes([id; 32])),
+        }
+    }
+
+    /// A stand-in for the look-up: each name's own address, and its peer ID.
+    fn answer(names: &[NamedSeed]) -> Vec<MultiAddr> {
+        let answer = |(at, named): (u8, &NamedSeed)| {
+            MultiAddr::quic(SocketAddr::from(([203, 0, 113, at], named.port)))
+                .with_peer_id(named.peer_id)
+        };
+        (1u8..).zip(names).map(answer).collect()
+    }
+
+    /// Resolution with the override file `file` and neither explicit nor
+    /// manifest peers.
+    fn resolve_file(
+        file: Option<&str>,
+        look_up: impl FnOnce(&[NamedSeed]) -> Vec<MultiAddr>,
+    ) -> Result<Vec<MultiAddr>> {
+        let file = file.map(|text| crate::network_defaults::parse_bootstrap_seeds(text).unwrap());
+        resolve_bootstrap_multiaddrs_with(&[], None, || Ok(file), look_up)
+    }
+
+    #[test]
+    fn without_a_file_the_bundled_names_and_addresses_come_by_turns() {
+        let BootstrapSeeds { quic, names, .. } = bundled();
+        let named = answer(&names);
+        let peers = resolve_file(None, answer).unwrap();
+        assert_eq!(peers.len(), 22);
+        for (at, (named, quic)) in named.iter().zip(&quic).enumerate() {
+            assert_eq!(peers[2 * at], *named);
+            assert_eq!(peers[2 * at + 1], *quic);
+        }
+        assert_eq!(peers[20..], quic[10..]);
+        assert!(peers.iter().all(|peer| peer.peer_id().is_some()));
+
+        // A file that lists nothing counts as no file.
+        assert_eq!(resolve_file(Some(""), answer).unwrap(), peers);
+        // One of our nodes among the browser seeds alone adds no native peer.
+        let browser_only = format!("webrtc = [\"{}\"]", bundled().webrtc[0]);
+        assert_eq!(resolve_file(Some(&browser_only), answer).unwrap(), peers);
+        // No name answers: the addresses alone.
+        assert_eq!(resolve_file(None, |_| Vec::new()).unwrap(), quic);
+    }
+
+    #[test]
+    fn explicit_peers_and_a_manifest_read_no_file_and_look_up_no_name() {
+        let resolve = |explicit: &[MultiAddr], manifest: Option<&DevnetManifest>| {
+            resolve_bootstrap_multiaddrs_with(
+                explicit,
+                manifest,
+                || panic!("the file was read"),
+                |_| panic!("a name was looked up"),
+            )
+        };
+        let explicit = [address("192.0.2.1", 10000, 0)];
+        let manifest = test_manifest(vec!["192.0.2.2:10000".parse().unwrap()]);
+        assert_eq!(resolve(&explicit, Some(&manifest)).unwrap(), explicit);
+        assert_eq!(resolve(&[], Some(&manifest)).unwrap(), manifest.bootstrap);
+        assert!(matches!(
+            resolve(&[], Some(&test_manifest(vec![]))),
+            Err(Error::NoBootstrapPeers)
+        ));
+    }
+
+    /// A file that names one of our nodes, in any of its lists, comes before the
+    /// bundled seeds; its names are looked up with the bundled ones.
+    #[test]
+    fn a_file_that_names_one_of_our_nodes_comes_before_the_bundled_seeds() {
+        let BootstrapSeeds {
+            quic,
+            names,
+            webrtc,
+        } = bundled();
+        let own = address("192.0.2.1", 10000, 0);
+        let ours = names[0].peer_id.to_hex();
+        let id = "cd".repeat(32);
+        let other = format!("/dns4/seed.example.org/udp/10000/quic/p2p/{id}");
+        for file in [
+            format!("quic = [\"{own}\", \"/ip4/192.0.2.2/udp/10000/quic/p2p/{ours}\"]"),
+            format!("quic = [\"{own}\"]\nnames = [\"{}\"]", names[0]),
+            format!("quic = [\"{own}\"]\nwebrtc = [\"{}\"]", webrtc[0]),
+            format!(
+                "quic = [\"{own}\"]\nnames = [\"{other}\", \"{}\"]",
+                names[1]
+            ),
+        ] {
+            let parsed = crate::network_defaults::parse_bootstrap_seeds(&file).unwrap();
+            let expected_names = [parsed.names, names.clone()].concat();
+            let peers = resolve_file(Some(&file), |looked_up| {
+                assert_eq!(looked_up, expected_names, "{file}");
+                Vec::new()
+            })
+            .unwrap();
+            assert_eq!(peers, [parsed.quic, quic.clone()].concat(), "{file}");
+        }
+    }
+
+    /// A file that names none of our nodes belongs to another network: neither
+    /// our addresses nor our names are used with it.
+    #[test]
+    fn a_file_of_another_network_is_used_alone() {
+        let id = "cd".repeat(32);
+        let own = address("192.0.2.1", 10000, 0xcd);
+        let bare = address("192.0.2.1", 10000, 0);
+        let looks_up_none = |names: &[NamedSeed]| {
+            assert!(names.is_empty(), "{names:?}");
+            Vec::new()
+        };
+        for seed in [&own, &bare] {
+            assert_eq!(
+                resolve_file(Some(&format!("quic = [\"{seed}\"]")), looks_up_none).unwrap(),
+                std::slice::from_ref(seed)
+            );
+        }
+        // One of our addresses without its peer ID names no node.
+        let ours = bundled().quic[0].socket_addr().unwrap();
+        assert_eq!(
+            resolve_file(Some(&format!("peers = [\"{ours}\"]")), looks_up_none).unwrap(),
+            [MultiAddr::quic(ours)]
+        );
+
+        let named = format!("names = [\"/dns4/seed.example.org/udp/10000/quic/p2p/{id}\"]");
+        assert_eq!(
+            resolve_file(Some(&named), answer).unwrap(),
+            [address("203.0.113.1", 10000, 0xcd)]
+        );
+        assert!(matches!(
+            resolve_file(Some(&named), |_| Vec::new()),
+            Err(Error::NoBootstrapPeers)
+        ));
+
+        // Another network's browser seeds alone: no native peer, and none of ours.
+        let upstream =
+            crate::network_defaults::parse_bootstrap_seeds(UPSTREAM_BOOTSTRAP_PEERS).unwrap();
+        let browser_only = format!("webrtc = [\"{}\"]", upstream.webrtc[0]);
+        assert!(matches!(
+            resolve_file(Some(&browser_only), looks_up_none),
+            Err(Error::NoBootstrapPeers)
+        ));
+    }
+
+    #[test]
+    fn one_address_appears_once_with_its_peer_id_in_the_earlier_place() {
+        let peers = in_dial_order(
+            vec![address("192.0.2.1", 1, 0), address("192.0.2.2", 1, 2)],
+            vec![address("192.0.2.3", 1, 3), address("192.0.2.1", 1, 1)],
+            vec![
+                address("192.0.2.3", 1, 3),
+                address("192.0.2.2", 1, 0),
+                address("192.0.2.2", 2, 4),
+            ],
+        );
+        assert_eq!(
+            peers,
+            [
+                address("192.0.2.1", 1, 1),
+                address("192.0.2.2", 1, 2),
+                address("192.0.2.3", 1, 3),
+                address("192.0.2.2", 2, 4),
+            ]
+        );
+    }
+
+    /// A wrong answer for a name costs that name alone: the built-in entry of
+    /// the node it points at stays.
+    #[test]
+    fn a_name_at_a_built_in_address_with_another_peer_id_is_left_out() {
+        let wrong = address("192.0.2.2", 1, 9);
+        let built_in = vec![address("192.0.2.1", 1, 1), address("192.0.2.2", 1, 2)];
+        let peers = in_dial_order(
+            vec![address("192.0.2.2", 1, 0)],
+            vec![wrong.clone(), address("192.0.2.3", 1, 3)],
+            built_in.clone(),
+        );
+        assert_eq!(
+            peers,
+            [
+                address("192.0.2.2", 1, 2),
+                address("192.0.2.3", 1, 3),
+                address("192.0.2.1", 1, 1),
+            ]
+        );
+        // An address configured with a peer ID stays as given.
+        assert_eq!(
+            in_dial_order(vec![wrong.clone()], Vec::new(), built_in),
+            [wrong.clone(), address("192.0.2.1", 1, 1)]
+        );
+        // Without the built-in list there is nothing to contradict.
+        assert_eq!(
+            in_dial_order(Vec::new(), vec![wrong.clone()], Vec::new()),
+            [wrong]
+        );
+    }
+
+    fn named(host: &str, port: u16, id: u8) -> NamedSeed {
+        NamedSeed {
+            host: host.to_string(),
+            port,
+            peer_id: PeerId::from_bytes([id; 32]),
+        }
+    }
+
+    #[test]
+    fn a_look_up_uses_the_first_global_ipv4_answer_for_every_port_of_a_host() {
+        let names = [
+            named("a.example.org", 10000, 1),
+            named("blocked.example.org", 10000, 2),
+            named("silent.example.org", 10000, 3),
+            named("a.example.org", 10001, 4),
+        ];
+        let (asked, hosts) = std::sync::mpsc::channel();
+        let found = look_up_names(&names, Duration::from_secs(60), move |host: &str| {
+            asked.send(host.to_string()).unwrap();
+            let answers: &[&str] = match host {
+                "a.example.org" => &["2001:4860::1", "10.0.0.1", "8.8.8.8", "8.8.4.4"],
+                "blocked.example.org" => &["0.0.0.0", "127.0.0.1", "192.168.1.1", "169.254.1.1"],
+                _ => &[],
+            };
+            answers.iter().map(|ip| ip.parse().unwrap()).collect()
+        });
+        assert_eq!(
+            found,
+            [address("8.8.8.8", 10000, 1), address("8.8.8.8", 10001, 4)]
+        );
+        // One look-up for each host name.
+        assert_eq!(hosts.iter().count(), 3);
+        assert!(look_up_names(&[], Duration::from_secs(60), |_: &str| Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn only_global_unicast_addresses_are_used() {
+        for ip in [
+            "0.0.0.0",
+            "10.1.2.3",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.0.1",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.0.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert!(!is_global_unicast(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "192.1.0.1"] {
+            assert!(is_global_unicast(ip.parse().unwrap()), "{ip}");
+        }
+        for seed in bundled().quic {
+            let Some(IpAddr::V4(ip)) = seed.ip() else {
+                panic!("{seed} is not an IPv4 address");
+            };
+            assert!(is_global_unicast(ip), "{seed}");
+        }
+    }
+
+    #[test]
+    fn a_resolver_that_never_answers_costs_only_the_time_given() {
+        let names = [
+            named("silent.example.org", 10000, 1),
+            named("a.example.org", 10000, 2),
+        ];
+        let started = Instant::now();
+        let found = look_up_names(&names, Duration::from_secs(1), |host: &str| {
+            if host == "silent.example.org" {
+                loop {
+                    std::thread::park();
+                }
+            }
+            vec![IpAddr::from([8, 8, 8, 8])]
+        });
+        let took = started.elapsed();
+        assert_eq!(found, [address("8.8.8.8", 10000, 2)]);
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
     }
 
     #[test]

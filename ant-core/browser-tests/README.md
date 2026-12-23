@@ -56,8 +56,8 @@ pins the node: darwin-node's repository, then the revision. It is the revision
 native suites run the same nodes, which dial a verified direct address before a
 relay in both (the native suite's are built with `vendor/saorsa-core`, darwin-node's
 copy); `scripts/darwin-node-pin.py`, which CI runs, checks that the pins agree. It is
-currently `6e792ac`: darwin-node `0.24.0+ds.22` on its `main`, upstream node v0.24.0 merged
-into node release `v0.23.0+ds.21`, which keeps the price curve (100 DARWIN per
+currently `d934b24`, on its `main`: node release `v0.24.0+ds.23` with the starting peers that
+this client ships too, each with its peer ID. It keeps the price curve (100 DARWIN per
 GB of full chunks on empty nodes, divisor 2,000, both curves accepted) and root
 payments. It prices records by size as node release 2 does, quotes a
 client settling at version 2 at its weight total, and accepts root payment

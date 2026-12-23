@@ -35,7 +35,10 @@ use crate::{
     dht::core_engine::{AddressType, AtomicInstant, BucketRefreshCandidate, NodeInfo},
     dht::{AdmissionResult, DhtCoreEngine, DhtKey, Key, RoutingTableEvent},
     error::{DhtError, IdentityError, NetworkError},
-    network::{NodeConfig, NodeMode},
+    network::{
+        BOOTSTRAP_IDENTITY_TIMEOUT_SECS, CLIENT_BOOTSTRAP_TARGET, MAX_CONCURRENT_BOOTSTRAP_DIALS,
+        NodeConfig, NodeMode, bootstrap_peer_identity_matches,
+    },
     rate_limit::{Engine, SharedEngine},
     reachability::canary::{
         RELAY_CANARY_HANDLER_TIMEOUT, RELAY_CANARY_PROTOCOL, RELAY_CANARY_WIRE_TOPIC,
@@ -711,6 +714,12 @@ pub struct DhtNetworkManager {
     /// in-session counterpart to the `last_seen`/revalidation gating
     /// that closes the cross-session eviction loop.
     identity_failure_cache: Arc<IdentityFailureCache>,
+    /// The channels on which a peer was refused ([`Self::refuse_peer`]). A
+    /// channel ID is the remote address, so there are at most as many as the
+    /// addresses dialed at the start and at a re-dial. The transport's maps can
+    /// name such a channel after its connection closed, so
+    /// [`Self::has_open_connection`] asks QUIC about it.
+    refused_channels: parking_lot::Mutex<HashSet<String>>,
     /// In-flight dial+identity-exchange coordinator keyed by app-level
     /// `PeerId`. Collapses concurrent [`Self::ensure_peer_channel`]
     /// calls for the same peer onto a single dial so the identity
@@ -1021,6 +1030,56 @@ impl DialFailureCache {
             .retain(|_, at| at.elapsed() < DIAL_FAILURE_PUBLISH_EXEMPTION_TTL);
         self.exempt.insert((*peer, addr), Instant::now());
     }
+
+    /// Drop only `addr`'s own per-address failure, after its owner signed a
+    /// newer address record that lists it (see
+    /// [`clear_dial_failures_for_newer_record`]).
+    ///
+    /// Unlike [`Self::clear`] it leaves the IP-level relay suppression alone
+    /// (a newer record is not proof that this node can reach the relay IP),
+    /// and unlike [`Self::note_republished`] it grants no exemption from it.
+    fn clear_address(&self, addr: &SocketAddr) {
+        let addr = Self::canon_key(*addr);
+        self.entries.remove(&addr);
+    }
+}
+
+/// Restart recovery: when a peer's newer signed address record is applied,
+/// whether the peer published it or another peer relayed it in a lookup,
+/// clear the per-address dial failures of every address in it, including
+/// addresses the previous record already listed.
+///
+/// A peer re-signs its record only when its addresses change or when it has
+/// none yet, which is the case right after it starts; periodic re-publication
+/// reuses the same signed record, which is not applied twice. So a newer
+/// record with an unchanged address set means the peer has started again,
+/// and without this a node that restarts at the same address stays skipped
+/// for up to [`DIAL_FAILURE_CACHE_TTL`], each skipped attempt counted as a
+/// failed dial against it. The record is signed by its owner, so another peer
+/// cannot produce this evidence. A copy at the same sequence is not applied
+/// and clears nothing, so re-publication cannot cause a redial loop.
+///
+/// Only the addresses' own entries are cleared: IP-level relay suppression
+/// stays until a real dial succeeds, and no exemption is granted. This sits
+/// beside [`clear_dial_failures_for_published`] and is called just after each
+/// call of it, which keeps upstream's rules for re-acquired relay addresses.
+/// Returns the number of addresses cleared; a no-op when nothing was applied.
+fn clear_dial_failures_for_newer_record(
+    cache: &DialFailureCache,
+    applied: bool,
+    addresses: &[(crate::MultiAddr, AddressType)],
+) -> usize {
+    if !applied {
+        return 0;
+    }
+    let mut cleared = 0;
+    for (addr, _ty) in addresses {
+        if let Some(socket_addr) = addr.dialable_socket_addr() {
+            cache.clear_address(&socket_addr);
+            cleared += 1;
+        }
+    }
+    cleared
 }
 
 /// ADR-011 self-heal: when a newer authoritative `PublishAddressSet` from
@@ -1574,6 +1633,7 @@ impl DhtNetworkManager {
             last_rebootstrap: tokio::sync::Mutex::new(None),
             dial_failure_cache: Arc::new(DialFailureCache::new()),
             identity_failure_cache: Arc::new(IdentityFailureCache::new()),
+            refused_channels: parking_lot::Mutex::new(HashSet::new()),
             pending_peer_dials: Arc::new(DashMap::new()),
             lookup_failures: Arc::new(LookupFailureCoordinator::new()),
             relay_canary_rate_limiter: Arc::new(Engine::new(relay_canary_rate_limit_config())),
@@ -2144,7 +2204,7 @@ impl DhtNetworkManager {
     /// Runs automatically from the maintenance driver; public so consumers
     /// (e.g. daemons with a recovery endpoint) can also request an attempt —
     /// the threshold and cooldown checks make an extra call cheap and safe.
-    pub async fn maybe_rebootstrap(&self) {
+    pub async fn maybe_rebootstrap(self: &Arc<Self>) {
         let rt_size = self.get_routing_table_size().await;
         if rt_size >= AUTO_REBOOTSTRAP_THRESHOLD {
             return;
@@ -2190,16 +2250,19 @@ impl DhtNetworkManager {
                 "Auto re-bootstrap: no connected peers — re-dialing {} configured bootstrap peer(s)",
                 configured.len()
             );
-            for addr in configured {
-                match self.transport.connect_peer(addr).await {
-                    Ok(_) => debug!("Auto re-bootstrap: reconnected to {addr}"),
-                    Err(e) => debug!("Auto re-bootstrap: dial of {addr} failed: {e}"),
-                }
+            let dialable = configured
+                .iter()
+                .filter(|addr| addr.dialable_socket_addr().is_some())
+                .cloned()
+                .collect();
+            connected = self.dial_configured_bootstrap_peers(dialable, 0).await;
+            if connected.is_empty() {
+                // As at the start: a peer may have dialed this node meanwhile.
+                connected = self.transport.connected_peers().await;
             }
-            connected = self.transport.connected_peers().await;
             if connected.is_empty() {
                 warn!(
-                    "Auto re-bootstrap: all {} configured bootstrap peer(s) unreachable",
+                    "Auto re-bootstrap: all {} configured bootstrap peer(s) unreachable or refused",
                     configured.len()
                 );
                 return;
@@ -2217,6 +2280,193 @@ impl DhtNetworkManager {
                 warn!("Auto re-bootstrap failed: {e}");
             }
         }
+    }
+
+    /// Dial the configured bootstrap peers, at most
+    /// [`MAX_CONCURRENT_BOOTSTRAP_DIALS`] at once, and return the ones that were
+    /// accepted: an entry that carries a peer ID accepts only the peer that
+    /// proves that identity, an entry without one accepts any peer.
+    ///
+    /// Each address is dialed once. The transport has one connection to an
+    /// address, so a second dial would get the same one, and could refuse the
+    /// peer that the first accepted. Entries that name one address accept the
+    /// peer that any of them asks for.
+    ///
+    /// The start and [`Self::maybe_rebootstrap`] both dial through here.
+    /// `connected` is how many bootstrap peers the caller has already; a client
+    /// stops at [`CLIENT_BOOTSTRAP_TARGET`] in all and starts no further dial.
+    ///
+    /// Each dial runs in a task of its own. When a client stops here, the dials
+    /// under way are not waited for, but each still ends with its identity
+    /// check. A dial dropped half-way would leave its connection open and
+    /// its peer in the routing table with the check not made.
+    pub(crate) async fn dial_configured_bootstrap_peers(
+        self: &Arc<Self>,
+        addrs: Vec<MultiAddr>,
+        connected: usize,
+    ) -> Vec<PeerId> {
+        let client_mode = matches!(self.config.node_config.mode, NodeMode::Client);
+        let identity_timeout = Duration::from_secs(BOOTSTRAP_IDENTITY_TIMEOUT_SECS);
+        let mut targets: Vec<(MultiAddr, Vec<Option<PeerId>>)> = Vec::new();
+        for addr in addrs {
+            let expected = addr.peer_id().copied();
+            let socket_addr = addr.dialable_socket_addr();
+            match targets
+                .iter_mut()
+                .find(|(target, _)| target.dialable_socket_addr() == socket_addr)
+            {
+                Some((_, expected_peer_ids)) => expected_peer_ids.push(expected),
+                None => targets.push((addr, vec![expected])),
+            }
+        }
+        let mut accepted = Vec::new();
+        let mut dials = futures::stream::iter(targets.into_iter().map(|(addr, expected)| {
+            let this = Arc::clone(self);
+            async move {
+                let dial = tokio::spawn(async move {
+                    tokio::select! {
+                        () = this.shutdown.cancelled() => None,
+                        peer_id = this.dial_bootstrap_addr_set(
+                            std::slice::from_ref(&addr),
+                            identity_timeout,
+                            "configured",
+                            &expected,
+                        ) => peer_id,
+                    }
+                });
+                dial.await.ok().flatten()
+            }
+        }))
+        .buffer_unordered(MAX_CONCURRENT_BOOTSTRAP_DIALS);
+        while let Some(result) = dials.next().await {
+            if let Some(peer_id) = result {
+                accepted.push(peer_id);
+                let total = connected + accepted.len();
+                if client_mode && total >= CLIENT_BOOTSTRAP_TARGET {
+                    debug!(
+                        "Client bootstrap target reached ({total} peers) — starting no further dials"
+                    );
+                    break;
+                }
+            }
+        }
+        accepted
+    }
+
+    /// Dial a single bootstrap peer's address set, stopping at the first
+    /// address that completes the identity handshake. Returns the remote peer's
+    /// cryptographic PeerId on success. Safe to call concurrently for different
+    /// peers.
+    ///
+    /// `expected` holds what each entry for these addresses asks for: a peer ID,
+    /// or `None` for any peer. A peer that proves an identity none of them asks
+    /// for is refused ([`Self::refuse_peer`]) and the next address is tried.
+    pub(crate) async fn dial_bootstrap_addr_set(
+        &self,
+        addrs: &[MultiAddr],
+        identity_timeout: Duration,
+        source: &'static str,
+        expected: &[Option<PeerId>],
+    ) -> Option<PeerId> {
+        let accepts = |peer_id: PeerId| {
+            expected
+                .iter()
+                .any(|expected| bootstrap_peer_identity_matches(*expected, peer_id))
+        };
+        for addr in addrs {
+            // Log the transport part only: a MultiAddr's Display appends
+            // `/p2p/<peer id>`, and no line here may tie a peer ID to its IP.
+            let log_addr = addr.transport();
+            // Dial the transport part only, for the same reason: the transport's
+            // errors print the address they were given. It also keeps the routing
+            // table to one form of the address, the one an entry without a peer
+            // ID gives.
+            let dial_addr = MultiAddr::new(log_addr.clone());
+            // A dial of an address that is connected gets the connection there
+            // is. A peer that proved its identity on it before this dial (one of
+            // the close-group cache, or one that dialed this node) is not this
+            // dial's to refuse: the address is left out and the peer stays.
+            if let Some(socket_addr) = addr.dialable_socket_addr()
+                && let Some(connected) = self.transport.peer_id_for_addr(&socket_addr).await
+                && !accepts(connected)
+            {
+                warn!(
+                    bootstrap_source = source,
+                    address = %log_addr,
+                    "Another peer is connected at this bootstrap address; not dialing it"
+                );
+                continue;
+            }
+            // Bootstrap addresses come from operator-supplied seeds (CLI
+            // flags or config file). The local reachability classifier hasn't
+            // proven them yet, so log them as `Unverified` rather than
+            // `unknown`.
+            match self
+                .transport
+                .connect_peer_typed(&dial_addr, AddressType::Unverified)
+                .await
+            {
+                Ok(channel_id) => match self
+                    .transport
+                    .wait_for_peer_identity(&channel_id, identity_timeout)
+                    .await
+                {
+                    Ok(real_peer_id) => {
+                        if !accepts(real_peer_id) {
+                            warn!(
+                                bootstrap_source = source,
+                                address = %log_addr,
+                                "Bootstrap peer identity mismatch; rejecting connection"
+                            );
+                            self.refuse_peer(&channel_id, &real_peer_id).await;
+                            continue;
+                        }
+                        info!(
+                            bootstrap_source = source,
+                            outcome = "ok",
+                            address = %log_addr,
+                            "Bootstrap dial completed"
+                        );
+                        return Some(real_peer_id);
+                    }
+                    Err(e) => {
+                        info!(
+                            bootstrap_source = source,
+                            outcome = "identity_timeout",
+                            address = %log_addr,
+                            error = %e,
+                            "Bootstrap dial failed"
+                        );
+                        warn!(
+                            "Timeout waiting for identity from bootstrap peer {}: {}, \
+                             closing channel {}",
+                            log_addr, e, channel_id
+                        );
+                        // An identity proved after the last look is checked too.
+                        // A connection that proved one and closed by itself
+                        // between two looks has left the maps, so that peer is
+                        // not known here: it stays an unconnected contact, as
+                        // any peer whose connection closes does.
+                        let late = self.transport.peers_on_channel(&channel_id).await;
+                        self.transport.disconnect_channel(&channel_id).await;
+                        for peer_id in late.iter().filter(|peer_id| !accepts(**peer_id)) {
+                            self.refuse_peer(&channel_id, peer_id).await;
+                        }
+                    }
+                },
+                Err(e) => {
+                    info!(
+                        bootstrap_source = source,
+                        outcome = "connect_error",
+                        address = %log_addr,
+                        error = %e,
+                        "Bootstrap dial failed"
+                    );
+                    warn!("Failed to connect to bootstrap peer {}: {}", log_addr, e);
+                }
+            }
+        }
+        None
     }
 
     /// Compute a randomised duration between `min` and `max`.
@@ -3448,6 +3698,7 @@ impl DhtNetworkManager {
                 &previous,
                 &current,
             );
+            clear_dial_failures_for_newer_record(self.dial_failure_cache.as_ref(), true, &current);
         }
         Some(native)
     }
@@ -3504,6 +3755,12 @@ impl DhtNetworkManager {
                 &previous,
                 &current,
             );
+        }
+        // A newer record relayed in a lookup answer (not authoritative) is
+        // signed by its owner too, so it clears the same way.
+        if applied {
+            let current = dht.get_node_addresses_typed(owner).await;
+            clear_dial_failures_for_newer_record(self.dial_failure_cache.as_ref(), true, &current);
         }
         applied
     }
@@ -4974,13 +5231,19 @@ impl DhtNetworkManager {
                         .filter(|(addr, _)| current.iter().any(|(c, _)| c == addr))
                         .cloned()
                         .collect();
-                    clear_dial_failures_for_published(
+                    let cleared = clear_dial_failures_for_published(
                         self.dial_failure_cache.as_ref(),
                         authenticated_sender,
                         true,
                         &previous_addresses,
                         &still_current,
-                    )
+                    );
+                    clear_dial_failures_for_newer_record(
+                        self.dial_failure_cache.as_ref(),
+                        true,
+                        &still_current,
+                    );
+                    cleared
                 } else {
                     0
                 };
@@ -5660,7 +5923,16 @@ impl DhtNetworkManager {
                     .map(|engine| engine.score(peer_id))
                     .unwrap_or(DEFAULT_NEUTRAL_TRUST)
             };
-            let add_result = self.dht.write().await.add_node(node_info, &trust_fn).await;
+            // Only a peer that is still connected is added, and that is read
+            // under the table's write lock: see `refuse_peer`.
+            let add_result = {
+                let mut dht = self.dht.write().await;
+                if self.has_open_connection(&node_id).await {
+                    dht.add_node(node_info, &trust_fn).await
+                } else {
+                    Err(anyhow::anyhow!("the peer is no longer connected"))
+                }
+            };
             match add_result {
                 Ok(AdmissionResult::Admitted(rt_events)) => {
                     info!("Added peer {} to DHT routing table", app_peer_id_hex);
@@ -5700,6 +5972,76 @@ impl DhtNetworkManager {
                 dht_key,
             });
         }
+    }
+
+    /// Refuse a peer that answered a dial and proved another identity than the
+    /// one asked for: close the channel, and take the peer out of the routing
+    /// table when the transport has no other open connection to it.
+    ///
+    /// The connection event admits every peer that proves an identity, and it
+    /// is handled by another task, before or after this. Neither order leaves
+    /// the refused peer in the table. [`Self::handle_peer_connected`] adds a
+    /// peer, and [`Self::revalidate_and_retry_admission`] adds one later, only
+    /// while they hold the table's write lock and find a connection to it
+    /// ([`Self::has_open_connection`]); this function closes the connection
+    /// first and takes the lock second. So:
+    ///
+    /// - admission holds the lock first: the peer may be added, and is removed
+    ///   here, under the lock, afterwards;
+    /// - this function holds the lock first: the connection was closed before
+    ///   that, so admission finds none and adds nothing.
+    ///
+    /// The transport may still read a message that arrived before the close,
+    /// and it then puts the channel back in its maps. Before this function has
+    /// the lock, the channel is dropped again here. Later, the message is a new
+    /// connection event, and the admission it leads to drops the channel,
+    /// because it is one of `refused_channels` and its connection is closed.
+    /// While the peer has a second channel, the message gives no event, and the
+    /// channel stays in the maps until the second refusal drops it.
+    ///
+    /// The lock order is the table's lock, then the transport's maps. The maps'
+    /// locks are held in synchronous code only, never across an await, and the
+    /// transport has no access to the table, so nothing holds a map and waits
+    /// for the table.
+    ///
+    /// Only the channel is remembered, and nothing about the peer: ordinary
+    /// discovery may add it later, like any other peer, also at this address,
+    /// because then its connection is open.
+    async fn refuse_peer(&self, channel_id: &str, peer_id: &PeerId) {
+        self.refused_channels.lock().insert(channel_id.to_string());
+        self.transport.disconnect_channel(channel_id).await;
+        let rt_events = {
+            let mut dht = self.dht.write().await;
+            self.transport.remove_channel(channel_id).await;
+            if self.has_open_connection(peer_id).await {
+                Vec::new()
+            } else {
+                dht.remove_node_by_id(peer_id).await
+            }
+        };
+        self.broadcast_routing_events(&rt_events);
+    }
+
+    /// Whether the transport has a connection to `peer_id`.
+    ///
+    /// Its maps answer this, except for a channel on which a peer was refused: a
+    /// message read after that channel closed puts it back in them, and no later
+    /// event takes it out when the loss was handled before. Such a channel is
+    /// dropped first when its connection is closed, by the rule that holds after
+    /// a failed send: an error that does not name the channel stale leaves the
+    /// channel only while QUIC holds its connection open. No other channel is
+    /// looked at or dropped, so nothing changes for a peer without a refusal.
+    async fn has_open_connection(&self, peer_id: &PeerId) -> bool {
+        let not_stale = P2PError::Timeout(Duration::ZERO);
+        for channel_id in self.transport.channels_for_peer(peer_id).await {
+            let refused = self.refused_channels.lock().contains(&channel_id);
+            if refused {
+                self.transport
+                    .remove_channel_after_send_failure(&channel_id, &not_stale)
+                    .await;
+            }
+        }
+        self.transport.is_peer_connected(peer_id).await
     }
 
     /// Spawn stale-peer revalidation and retry routing-table admission.
@@ -6047,6 +6389,15 @@ impl DhtNetworkManager {
         for peer_id in &evicted_peers {
             let removal_events = dht.remove_node_by_id(peer_id).await;
             all_events.extend(removal_events);
+        }
+
+        // The candidate may have been refused or lost during the pings: see
+        // `refuse_peer`. The evictions stand, and the caller broadcasts events
+        // for an admission only, so theirs are broadcast here.
+        if !self.has_open_connection(&candidate.id).await {
+            drop(dht);
+            self.broadcast_routing_events(&all_events);
+            return Err(anyhow::anyhow!("the candidate is no longer connected"));
         }
 
         let admission_events = dht
@@ -8619,6 +8970,222 @@ mod tests {
         );
     }
 
+    // Restart recovery: a newer signed address record clears its addresses'
+    // own dial failures, unchanged addresses included.
+
+    #[test]
+    fn newer_record_clears_an_unchanged_address() {
+        let cache = DialFailureCache::new();
+        let peer = PeerId::from_bytes([1; 32]);
+        let direct = crate::MultiAddr::quic(sock("203.0.113.8:9000"));
+        let direct_sa = direct.dialable_socket_addr().expect("dialable");
+        let addrs = vec![(direct, AddressType::Direct)];
+
+        cache.record_failure(direct_sa, AddressType::Direct);
+        // Upstream's rule alone clears nothing for an unchanged set...
+        assert_eq!(
+            clear_dial_failures_for_published(&cache, &peer, true, &addrs, &addrs),
+            0
+        );
+        assert!(cache.is_failed_for_dial(&peer, &direct_sa, AddressType::Direct));
+        // ...a newer record with the same addresses clears the failure.
+        assert_eq!(
+            clear_dial_failures_for_newer_record(&cache, true, &addrs),
+            1
+        );
+        assert!(
+            !cache.is_failed_for_dial(&peer, &direct_sa, AddressType::Direct),
+            "a peer that signed a newer record is dialled again"
+        );
+        assert!(cache.exempt.is_empty(), "no exemption is granted");
+    }
+
+    #[test]
+    fn the_same_record_again_clears_nothing() {
+        let cache = DialFailureCache::new();
+        let peer = PeerId::from_bytes([1; 32]);
+        let direct = crate::MultiAddr::quic(sock("203.0.113.8:9000"));
+        let direct_sa = direct.dialable_socket_addr().expect("dialable");
+        let addrs = vec![(direct, AddressType::Direct)];
+
+        cache.record_failure(direct_sa, AddressType::Direct);
+        // A copy at the same sequence is not applied.
+        assert_eq!(
+            clear_dial_failures_for_newer_record(&cache, false, &addrs),
+            0
+        );
+        assert!(
+            cache.is_failed_for_dial(&peer, &direct_sa, AddressType::Direct),
+            "re-forwarding the same record must not cause a redial loop"
+        );
+    }
+
+    #[test]
+    fn newer_record_leaves_relay_ip_suppression() {
+        let cache = DialFailureCache::new();
+        let owner = PeerId::from_bytes([1; 32]);
+        let mut socks = Vec::new();
+        for port in 9001..9001 + DIAL_FAILURE_IP_SUPPRESS_THRESHOLD as u16 {
+            let sa = sock(&format!("198.51.100.11:{port}"));
+            cache.record_failure(sa, AddressType::Relay);
+            socks.push(sa);
+        }
+        let ip = socks[0].ip();
+        assert!(cache.ip_is_suppressed(&ip));
+
+        let addrs = vec![(crate::MultiAddr::quic(socks[0]), AddressType::Relay)];
+        assert_eq!(
+            clear_dial_failures_for_newer_record(&cache, true, &addrs),
+            1
+        );
+
+        assert!(
+            cache.entries.get(&socks[0]).is_none(),
+            "the address's own entry is cleared"
+        );
+        assert!(
+            cache.ip_is_suppressed(&ip),
+            "the relay IP stays suppressed until a real dial succeeds"
+        );
+        assert!(
+            cache.is_failed_for_dial(&owner, &socks[0], AddressType::Relay),
+            "no exemption: the owner's relay session is still suppressed by its IP"
+        );
+        assert!(cache.is_failed(&socks[1], AddressType::Relay));
+        assert!(cache.exempt.is_empty(), "no exemption is granted");
+    }
+
+    async fn dial_recovery_node() -> crate::P2PNode {
+        crate::P2PNode::new(
+            NodeConfig::builder()
+                .local(true)
+                .port(0)
+                .ipv6(false)
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn dial_recovery_seed(manager: &DhtNetworkManager, owner: PeerId, address: &str) {
+        manager
+            .dht
+            .write()
+            .await
+            .add_node_no_trust(NodeInfo {
+                id: owner,
+                addresses: vec![address.parse().unwrap()],
+                address_types: vec![AddressType::Direct],
+                last_seen: AtomicInstant::now(),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn dial_recovery_record(address: &str) -> TransportAddressRecord {
+        TransportAddressRecord::from_multiaddr(&address.parse().unwrap(), KnownReachability::Direct)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_relayed_newer_record_clears_too() {
+        let node = dial_recovery_node().await;
+        let manager = node.dht_manager();
+        let owner = PeerId::from_bytes([0x31; 32]);
+        let address = "/ip4/8.8.4.4/udp/9000/quic";
+        dial_recovery_seed(manager, owner, address).await;
+        let socket = address
+            .parse::<crate::MultiAddr>()
+            .unwrap()
+            .dialable_socket_addr()
+            .unwrap();
+        manager
+            .dial_failure_cache
+            .record_failure(socket, AddressType::Direct);
+
+        let (records, native) = manager
+            .validate_transport_address_records(&owner, vec![dial_recovery_record(address)], None)
+            .await
+            .unwrap();
+        // Applied as a record relayed in a lookup answer.
+        assert!(
+            manager
+                .store_transport_address_set(&owner, 10, records, native, false, None)
+                .await
+        );
+        assert!(
+            !manager
+                .dial_failure_cache
+                .is_failed_for_dial(&owner, &socket, AddressType::Direct),
+            "a relayed newer record clears the address's failure"
+        );
+        assert!(
+            manager.dial_failure_cache.exempt.is_empty(),
+            "a relayed record grants no exemption"
+        );
+        node.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_peer_is_dialled_again() {
+        let node = dial_recovery_node().await;
+        let manager = node.dht_manager();
+        let owner = PeerId::from_bytes([0x32; 32]);
+        let address = "/ip4/8.8.8.8/udp/9000/quic";
+        dial_recovery_seed(manager, owner, address).await;
+        let socket = address
+            .parse::<crate::MultiAddr>()
+            .unwrap()
+            .dialable_socket_addr()
+            .unwrap();
+        let failed = || {
+            manager
+                .dial_failure_cache
+                .is_failed_for_dial(&owner, &socket, AddressType::Direct)
+        };
+
+        // The peer's record at sequence n.
+        assert!(
+            manager
+                .apply_transport_address_set(&owner, 10, vec![dial_recovery_record(address)], None)
+                .await
+        );
+        // It goes down; a dial fails.
+        manager
+            .dial_failure_cache
+            .record_failure(socket, AddressType::Direct);
+        assert!(failed());
+
+        // It restarts at the same address and signs n+1 with the same set.
+        assert!(
+            manager
+                .apply_transport_address_set(&owner, 11, vec![dial_recovery_record(address)], None)
+                .await
+        );
+        assert!(!failed(), "the restarted peer is dialled again");
+
+        // A later failure is not cleared by n or n+1 again (not applied).
+        manager
+            .dial_failure_cache
+            .record_failure(socket, AddressType::Direct);
+        for seq in [10, 11] {
+            assert!(
+                !manager
+                    .apply_transport_address_set(
+                        &owner,
+                        seq,
+                        vec![dial_recovery_record(address)],
+                        None
+                    )
+                    .await
+            );
+            assert!(failed(), "an old or repeated record clears nothing");
+        }
+        node.stop().await.unwrap();
+    }
+
     #[test]
     fn dial_failure_cache_expires_stale_entries_on_read() {
         // Insert an entry with a recorded_at timestamp older than the TTL
@@ -9054,5 +9621,304 @@ mod tests {
             matches!(decoded.payload, DhtNetworkOperation::Ping),
             "response should echo the request's Ping payload"
         );
+    }
+
+    /// Put an authenticated channel to `peer` in the maps of `manager`'s
+    /// transport, with no QUIC connection behind it, as a message read after
+    /// its connection closed does.
+    async fn inject_closed_channel(manager: &DhtNetworkManager, peer: PeerId, channel: &str) {
+        let now = tokio::time::Instant::now();
+        manager
+            .transport
+            .inject_peer(
+                channel.to_string(),
+                crate::network::PeerInfo {
+                    channel_id: channel.to_string(),
+                    addresses: vec![crate::MultiAddr::quic(channel.parse().unwrap())],
+                    connected_at: now,
+                    last_seen: now,
+                    status: crate::network::ConnectionStatus::Connected,
+                    protocols: Vec::new(),
+                    heartbeat_count: 0,
+                },
+            )
+            .await;
+        manager
+            .transport
+            .inject_active_connection(channel.to_string())
+            .await;
+        manager
+            .transport
+            .inject_peer_to_channel(peer, channel.to_string())
+            .await;
+    }
+
+    const REFUSAL_CHANNEL: &str = "8.8.8.8:9000";
+    const REFUSAL_ADDRESS: &str = "/ip4/8.8.8.8/udp/9000/quic";
+
+    /// Two nodes, and the first one's channel to the second, which has proved
+    /// its identity on it. Only their transports run: the test handles the
+    /// connection event itself, so it sets the order of admission and refusal.
+    async fn connected_refusal_nodes() -> (crate::P2PNode, crate::P2PNode, String) {
+        let node = dial_recovery_node().await;
+        let other = dial_recovery_node().await;
+        for started in [&node, &other] {
+            started
+                .dht_manager()
+                .transport
+                .start_network_listeners()
+                .await
+                .unwrap();
+        }
+        let address = other
+            .listen_addrs()
+            .await
+            .into_iter()
+            .find(|addr| addr.is_ipv4())
+            .unwrap();
+        let transport = &node.dht_manager().transport;
+        let channel = transport.connect_peer(&address).await.unwrap();
+        let peer = transport
+            .wait_for_peer_identity(&channel, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(peer, *other.peer_id());
+        (node, other, channel)
+    }
+
+    fn removal_was_broadcast(
+        events: &mut broadcast::Receiver<DhtNetworkEvent>,
+        peer: PeerId,
+    ) -> bool {
+        let mut removed = false;
+        while let Ok(event) = events.try_recv() {
+            removed |= matches!(event, DhtNetworkEvent::PeerRemoved { peer_id } if peer_id == peer);
+        }
+        removed
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_the_admission_removes_the_peer() {
+        let (node, other, channel) = connected_refusal_nodes().await;
+        let manager = node.dht_manager();
+        let peer = *other.peer_id();
+        manager.handle_peer_connected(peer, "node/test").await;
+        assert!(manager.is_in_routing_table(&peer).await);
+
+        let mut events = manager.subscribe_events();
+        manager.refuse_peer(&channel, &peer).await;
+
+        assert!(!manager.is_in_routing_table(&peer).await);
+        assert!(!manager.transport.is_peer_connected(&peer).await);
+        assert!(
+            removal_was_broadcast(&mut events, peer),
+            "the removal is broadcast as other removals are"
+        );
+        node.stop().await.unwrap();
+        other.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_before_the_admission_keeps_the_peer_out() {
+        let (node, other, channel) = connected_refusal_nodes().await;
+        let manager = node.dht_manager();
+        let peer = *other.peer_id();
+
+        // The admission has read the peer's addresses and waits for the table
+        // when the channel closes.
+        let table = manager.dht.write().await;
+        let admission = tokio::spawn({
+            let manager = Arc::clone(manager);
+            async move { manager.handle_peer_connected(peer, "node/test").await }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        manager.transport.disconnect_channel(&channel).await;
+        drop(table);
+        admission.await.unwrap();
+
+        assert!(!manager.is_in_routing_table(&peer).await);
+        node.stop().await.unwrap();
+        other.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_peer_with_another_connection_stays() {
+        let (node, other, channel) = connected_refusal_nodes().await;
+        let manager = node.dht_manager();
+        let peer = *other.peer_id();
+        manager.handle_peer_connected(peer, "node/test").await;
+        inject_closed_channel(manager, peer, REFUSAL_CHANNEL).await;
+
+        manager.refuse_peer(REFUSAL_CHANNEL, &peer).await;
+
+        assert_eq!(manager.transport.channels_for_peer(&peer).await, [channel]);
+        assert!(manager.is_in_routing_table(&peer).await);
+        node.stop().await.unwrap();
+        other.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_closed_second_channel_does_not_keep_a_refused_peer() {
+        let node = dial_recovery_node().await;
+        let manager = node.dht_manager();
+        let peer = PeerId::from_bytes([0x48; 32]);
+        dial_recovery_seed(manager, peer, REFUSAL_ADDRESS).await;
+        inject_closed_channel(manager, peer, REFUSAL_CHANNEL).await;
+        // The peer is refused at another address first, and stays connected on
+        // this one. A message read after that close puts the other channel back.
+        inject_closed_channel(manager, peer, "8.8.4.4:9000").await;
+        manager.refuse_peer("8.8.4.4:9000", &peer).await;
+        assert!(manager.is_in_routing_table(&peer).await);
+        inject_closed_channel(manager, peer, "8.8.4.4:9000").await;
+
+        manager.refuse_peer(REFUSAL_CHANNEL, &peer).await;
+
+        assert!(!manager.is_in_routing_table(&peer).await);
+        assert!(!manager.transport.is_peer_connected(&peer).await);
+        node.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_read_after_the_close_does_not_keep_a_refused_peer() {
+        let node = dial_recovery_node().await;
+        let manager = node.dht_manager();
+        let peer = PeerId::from_bytes([0x44; 32]);
+        dial_recovery_seed(manager, peer, REFUSAL_ADDRESS).await;
+        inject_closed_channel(manager, peer, REFUSAL_CHANNEL).await;
+
+        let table = manager.dht.write().await;
+        let refusal = tokio::spawn({
+            let manager = Arc::clone(manager);
+            async move { manager.refuse_peer(REFUSAL_CHANNEL, &peer).await }
+        });
+        while manager.transport.is_peer_connected(&peer).await {
+            tokio::task::yield_now().await;
+        }
+        // The refusal has closed the channel and waits for the table. The
+        // transport reads one more message of the closed channel.
+        inject_closed_channel(manager, peer, REFUSAL_CHANNEL).await;
+        drop(table);
+        refusal.await.unwrap();
+
+        assert!(!manager.transport.is_peer_connected(&peer).await);
+        assert!(!manager.is_in_routing_table(&peer).await);
+        node.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_read_after_the_refusal_does_not_admit_the_peer() {
+        let node = dial_recovery_node().await;
+        let manager = node.dht_manager();
+        let peer = PeerId::from_bytes([0x43; 32]);
+        dial_recovery_seed(manager, peer, REFUSAL_ADDRESS).await;
+        inject_closed_channel(manager, peer, REFUSAL_CHANNEL).await;
+        manager.refuse_peer(REFUSAL_CHANNEL, &peer).await;
+        assert!(!manager.is_in_routing_table(&peer).await);
+
+        // The refusal is done. The transport reads one more message of the
+        // closed channel and reports the peer as connected.
+        inject_closed_channel(manager, peer, REFUSAL_CHANNEL).await;
+        manager.handle_peer_connected(peer, "node/test").await;
+
+        assert!(!manager.is_in_routing_table(&peer).await);
+        assert!(!manager.transport.is_peer_connected(&peer).await);
+        node.stop().await.unwrap();
+    }
+
+    /// Only a channel with a refusal is checked against QUIC. The maps name a
+    /// connection that QUIC does not know here, and the peer is admitted, as it
+    /// was before there were refusals.
+    #[tokio::test]
+    async fn a_refusal_changes_nothing_for_other_peers() {
+        let node = dial_recovery_node().await;
+        let manager = node.dht_manager();
+        let refused = PeerId::from_bytes([0x49; 32]);
+        inject_closed_channel(manager, refused, REFUSAL_CHANNEL).await;
+        manager.refuse_peer(REFUSAL_CHANNEL, &refused).await;
+
+        let other = PeerId::from_bytes([0x4a; 32]);
+        inject_closed_channel(manager, other, "8.8.4.4:9000").await;
+        manager.handle_peer_connected(other, "node/test").await;
+
+        assert!(manager.is_in_routing_table(&other).await);
+        assert!(manager.transport.is_peer_connected(&other).await);
+        node.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_wrong_entry_leaves_a_peer_connected_before_at_its_address() {
+        let (node, other, channel) = connected_refusal_nodes().await;
+        let manager = node.dht_manager();
+        let peer = *other.peer_id();
+        manager.handle_peer_connected(peer, "node/test").await;
+        let address = crate::MultiAddr::quic(channel.parse().unwrap());
+        let wrong = Some(PeerId::from_bytes([0x47; 32]));
+
+        let accepted = manager
+            .dial_bootstrap_addr_set(
+                std::slice::from_ref(&address),
+                Duration::from_secs(3),
+                "configured",
+                &[wrong],
+            )
+            .await;
+        assert_eq!(accepted, None, "the entry is not accepted");
+        assert_eq!(
+            manager.transport.channels_for_peer(&peer).await,
+            [channel.as_str()]
+        );
+        assert!(manager.is_in_routing_table(&peer).await);
+
+        let accepted = manager
+            .dial_bootstrap_addr_set(
+                std::slice::from_ref(&address),
+                Duration::from_secs(3),
+                "configured",
+                &[wrong, Some(peer)],
+            )
+            .await;
+        assert_eq!(accepted, Some(peer));
+        node.stop().await.unwrap();
+        other.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_candidate_refused_during_revalidation_is_not_admitted() {
+        let node = dial_recovery_node().await;
+        let manager = node.dht_manager();
+        let stale = PeerId::from_bytes([0x45; 32]);
+        dial_recovery_seed(manager, stale, "/ip4/8.8.4.4/udp/9000/quic").await;
+        // The stale peer does not answer: its dial is suppressed at once.
+        manager.identity_failure_cache.record_failure(stale);
+
+        // No connection to the candidate is left when the pings are done.
+        let candidate = NodeInfo {
+            id: PeerId::from_bytes([0x46; 32]),
+            addresses: vec![REFUSAL_ADDRESS.parse().unwrap()],
+            address_types: vec![AddressType::Unverified],
+            last_seen: AtomicInstant::now(),
+        };
+        let id = candidate.id;
+        let mut events = manager.subscribe_events();
+        let result = manager
+            .revalidate_and_retry_admission(
+                candidate,
+                vec!["8.8.8.8".parse().unwrap()],
+                0,
+                vec![(stale, 0)],
+                &|_: &PeerId| DEFAULT_NEUTRAL_TRUST,
+            )
+            .await;
+
+        assert!(result.is_err());
+        assert!(!manager.is_in_routing_table(&id).await);
+        assert!(
+            !manager.is_in_routing_table(&stale).await,
+            "the peer that did not answer is evicted all the same"
+        );
+        assert!(removal_was_broadcast(&mut events, stale));
+        node.stop().await.unwrap();
     }
 }

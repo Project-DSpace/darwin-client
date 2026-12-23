@@ -10,7 +10,8 @@ and against nothing while node release 1a's commit is unset.
 For --vendored, one repository stands for darwin-node and another for this
 one, each with a vendor/ant-protocol and a vendor/saorsa-core. The check
 passes only when both copies here are the same git trees as darwin-node's at
-the revision, so a change to either copy alone, on either side, fails it.
+the revision, so a change to either copy alone, on either side, fails it. The
+starting peers, a file at another path on each side, must be the same too.
 
     python3 scripts/test_darwin_node_pin.py
 """
@@ -93,6 +94,8 @@ COPIES = {
     "vendor/saorsa-core/VENDORED.md": "# the dial order\n",
     "vendor/saorsa-core/src/peer_record.rs": "// Direct before Relay\n",
 }
+# The starting peers, as each side commits them unless a test changes them.
+PEERS = 'quic = ["/ip4/192.0.2.1/udp/10000/quic"]\n'
 
 
 class VendoredCheck(unittest.TestCase):
@@ -112,27 +115,33 @@ class VendoredCheck(unittest.TestCase):
 
     @staticmethod
     def commit(repo, files):
-        """Commits exactly `files` ({path: text}) as `repo`'s vendor/."""
-        shutil.rmtree(repo / "vendor", ignore_errors=True)
+        """Commits exactly `files` ({path: text}) as `repo`'s files."""
+        for folder in ("vendor", "ant-core", "resources"):
+            shutil.rmtree(repo / folder, ignore_errors=True)
         for path, text in files.items():
             (repo / path).parent.mkdir(parents=True, exist_ok=True)
             (repo / path).write_text(text, encoding="utf-8", newline="\n")
         git(repo, "add", "--all")
-        git(repo, "commit", "--quiet", "--allow-empty", "-m", "vendor")
+        git(repo, "commit", "--quiet", "--allow-empty", "-m", "files")
         return git(repo, "rev-parse", "HEAD")
 
-    def check(self, ours, theirs):
+    def check(self, ours, theirs, our_peers=PEERS, their_peers=PEERS):
         """The check of `ours`, committed here, against `theirs`, committed in
-        darwin-node: (its result, darwin-node's revision)."""
+        darwin-node: (its result, darwin-node's revision). Each side's starting
+        peers are committed too, unless they are None."""
+        if our_peers is not None:
+            ours = {**ours, pin.STARTING_PEERS: our_peers}
+        if their_peers is not None:
+            theirs = {**theirs, pin.NODE_STARTING_PEERS: their_peers}
         here = pathlib.Path(tempfile.mkdtemp(dir=self.root))
         git(here, "init", "--quiet", "--initial-branch=main")
         self.commit(here, ours)
         revision = self.commit(self.node, theirs)
         return pin.check_vendored(self.node.as_uri(), revision, root=here), revision
 
-    def mismatch(self, ours, theirs):
+    def mismatch(self, ours, theirs, **peers):
         with self.assertRaises(pin.Mismatch) as caught:
-            self.check(ours, theirs)
+            self.check(ours, theirs, **peers)
         return str(caught.exception)
 
     def test_both_copies_are_checked(self):
@@ -174,6 +183,25 @@ class VendoredCheck(unittest.TestCase):
         self.assertIn("vendor/saorsa-core is missing from darwin-node at", message)
         message = self.mismatch(without, COPIES)
         self.assertIn("vendor/saorsa-core is missing from HEAD here", message)
+
+    def test_starting_peers_that_differ_fail_and_name_the_file_to_copy(self):
+        self.assertEqual(pin.STARTING_PEERS, "ant-core/resources/bootstrap_peers.toml")
+        self.assertEqual(pin.NODE_STARTING_PEERS, "resources/bootstrap_peers.toml")
+        other = PEERS.replace("192.0.2.1", "192.0.2.2")
+        for peers in ({"our_peers": other}, {"their_peers": other}):
+            message = self.mismatch(COPIES, COPIES, **peers)
+            self.assertIn(
+                "copy darwin-node's file over ant-core/resources/bootstrap_peers.toml", message
+            )
+            self.assertNotIn("vendor/", message)
+
+    def test_starting_peers_missing_from_either_side_fail(self):
+        message = self.mismatch(COPIES, COPIES, our_peers=None)
+        self.assertIn(
+            "ant-core/resources/bootstrap_peers.toml is missing from HEAD here", message)
+        message = self.mismatch(COPIES, COPIES, their_peers=None)
+        self.assertIn(
+            "\nresources/bootstrap_peers.toml is missing from darwin-node at", "\n" + message)
 
 
 if __name__ == "__main__":

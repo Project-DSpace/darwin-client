@@ -423,7 +423,7 @@ mod tests {
                 data_dir_path: Some(tmp.path().join("nodes")),
                 log_dir_path: Some(tmp.path().join("logs")),
                 binary_source: BinarySource::LocalPath(binary),
-                bootstrap_peers: vec!["142.93.32.90:10000".to_string()],
+                bootstrap_peers: vec!["192.0.2.10:10000".to_string()],
                 env_variables: vec![("ANT_EVM_RPC_URL".to_string(), "https://rpc".to_string())],
                 ..Default::default()
             };

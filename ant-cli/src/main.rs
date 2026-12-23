@@ -303,8 +303,11 @@ async fn build_data_client(
     // Explicit network selectors should be isolated from the general client
     // peer cache. `--bootstrap` and `--devnet-manifest` both mean "use exactly
     // this network entrypoint", so cached public-network peers must not be
-    // mixed in or saved back from that run.
-    let use_peer_cache = ctx.devnet_manifest.is_none() && ctx.bootstrap.is_empty();
+    // mixed in or saved back from that run. The same holds for a seed file that
+    // names the nodes of another network.
+    let use_peer_cache = ctx.devnet_manifest.is_none()
+        && ctx.bootstrap.is_empty()
+        && !names_another_network(&bootstrap)?;
 
     // Connection phase with animated spinner showing peer discovery in real-time.
     // The spinner is the user-facing UI; tracing::info! provides log-level visibility
@@ -643,6 +646,17 @@ async fn create_client_node(
     Ok(node)
 }
 
+/// Whether `bootstrap` names nodes by peer ID and none of them is in the list
+/// bundled into this program: the starting peers of another network. Addresses
+/// without a peer ID do not say whose they are, so on their own they do not
+/// count as another network.
+fn names_another_network(bootstrap: &[MultiAddr]) -> anyhow::Result<bool> {
+    let bundled = ant_core::network_defaults::bundled_bootstrap_seeds()?.quic;
+    let mut named = bootstrap.iter().filter_map(MultiAddr::peer_id).peekable();
+    let ours = |id| bundled.iter().any(|seed| seed.peer_id() == Some(id));
+    Ok(named.peek().is_some() && !named.any(ours))
+}
+
 /// Create a P2P node without starting it (for spinner polling during start).
 async fn create_client_node_raw(
     bootstrap: &[MultiAddr],
@@ -716,6 +730,27 @@ mod tests {
             .expect("a client node");
         let client = data_client(node, ClientConfig::default(), None, &seeds);
         assert_eq!(client.network().bootstrap_peers(), &seeds[..]);
+    }
+
+    /// The saved peers are of the bundled network, so they stay out of a run
+    /// whose seeds name another network's nodes, and only out of that.
+    #[test]
+    fn only_peer_ids_of_other_nodes_make_another_network() {
+        let another = |seeds: &[&str]| {
+            let seeds: Vec<MultiAddr> = seeds.iter().map(|seed| seed.parse().unwrap()).collect();
+            names_another_network(&seeds).unwrap()
+        };
+        let ours = ant_core::network_defaults::bundled_bootstrap_seeds()
+            .unwrap()
+            .quic[0]
+            .to_string();
+        let other = format!("/ip4/192.0.2.1/udp/10000/quic/p2p/{}", "cd".repeat(32));
+        let bare = "/ip4/192.0.2.2/udp/10000/quic";
+        assert!(another(&[&other]));
+        assert!(another(&[bare, &other]));
+        assert!(!another(&[&other, &ours]));
+        assert!(!another(&[bare]));
+        assert!(!another(&[]));
     }
 
     fn context(evm_network: Option<&str>, devnet_manifest: Option<PathBuf>) -> DataCliContext {

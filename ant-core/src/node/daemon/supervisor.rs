@@ -1494,7 +1494,7 @@ mod tests {
         "ANT_WEBRTC_DIRECT_PORT": "11000",
         "ANT_EVM_RPC_URL": "https://rpc.mainnet.chain.robinhood.com"
       },
-      "bootstrap_peers": ["142.93.32.90:10000", "165.22.193.90:10000"],
+      "bootstrap_peers": ["192.0.2.10:10000", "192.0.2.20:10000"],
       "upgrade_channel": null,
       "evm_network": "arbitrum-one",
       "eviction": null
@@ -1538,9 +1538,9 @@ mod tests {
                 "--port",
                 "10000",
                 "--bootstrap",
-                "142.93.32.90:10000",
+                "192.0.2.10:10000",
                 "--bootstrap",
-                "165.22.193.90:10000",
+                "192.0.2.20:10000",
                 "--stop-on-upgrade",
                 "--evm-network",
                 "arbitrum-one",

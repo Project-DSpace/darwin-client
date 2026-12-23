@@ -44,7 +44,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 
-fn bootstrap_peer_identity_matches(expected: Option<PeerId>, actual: PeerId) -> bool {
+pub(crate) fn bootstrap_peer_identity_matches(expected: Option<PeerId>, actual: PeerId) -> bool {
     expected.is_none_or(|expected| expected == actual)
 }
 
@@ -177,15 +177,16 @@ const MIN_CLOSE_GROUP_CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
 ///
 /// `wait_for_peer_identity` short-circuits on channel close, so most dead
 /// channels surface in microseconds regardless of this budget.
-const BOOTSTRAP_IDENTITY_TIMEOUT_SECS: u64 = 3;
+pub(crate) const BOOTSTRAP_IDENTITY_TIMEOUT_SECS: u64 = 3;
 
-/// Maximum number of bootstrap peers dialed concurrently in Phase B.
+/// Maximum number of configured bootstrap peers dialed concurrently, in
+/// Phase B of the start and when an isolated node dials them again.
 ///
 /// Bounds the fan-out of configured bootstrap dials so simultaneous QUIC+PQC
 /// handshakes don't spike CPU or saturate the UDP socket. Chosen
 /// low on purpose: each dial runs a full ML-KEM key exchange and ML-DSA
 /// verification, and a cold-start node has no spare compute budget.
-const MAX_CONCURRENT_BOOTSTRAP_DIALS: usize = 4;
+pub(crate) const MAX_CONCURRENT_BOOTSTRAP_DIALS: usize = 4;
 
 /// Number of successful bootstrap connections after which a client-mode
 /// node stops dialing further candidates.
@@ -195,7 +196,7 @@ const MAX_CONCURRENT_BOOTSTRAP_DIALS: usize = 4;
 /// populated close-group buys them nothing. Stopping early cuts cold-start
 /// latency by skipping the tail of slow / dead candidates. Nodes always
 /// dial every candidate so their routing table converges fully.
-const CLIENT_BOOTSTRAP_TARGET: usize = 6;
+pub(crate) const CLIENT_BOOTSTRAP_TARGET: usize = 6;
 
 /// Maximum routing-snapshot peers dialled concurrently.
 ///
@@ -1748,14 +1749,6 @@ impl P2PNode {
         self.transport.remove_channel(channel_id).await
     }
 
-    /// Close a channel's QUIC connection and remove it from all tracking maps.
-    ///
-    /// Use when a transport-level connection was established but identity
-    /// exchange failed, so no [`PeerId`] is available for [`disconnect_peer`].
-    pub(crate) async fn disconnect_channel(&self, channel_id: &str) {
-        self.transport.disconnect_channel(channel_id).await;
-    }
-
     /// Check if an authenticated peer is connected (has at least one active channel).
     pub async fn is_peer_connected(&self, peer_id: &PeerId) -> bool {
         self.transport.is_peer_connected(peer_id).await
@@ -2245,12 +2238,12 @@ impl P2PNode {
         &self,
         close_group_cache: Option<&CloseGroupCache>,
     ) -> Result<()> {
-        // Each entry is a list of addresses for a single peer. Close-group
+        // Each serial entry is a list of addresses for a single peer. Close-group
         // peers are dialed serially to preserve trust-priority ordering;
         // configured bootstrap peers are dialed concurrently to cut cold-start
         // latency when some peers are slow or dead.
         let mut serial_addr_sets: Vec<(PeerId, Vec<MultiAddr>)> = Vec::new();
-        let mut parallel_addr_sets: Vec<Vec<MultiAddr>> = Vec::new();
+        let mut configured_addrs: Vec<MultiAddr> = Vec::new();
         let mut seen_addresses = std::collections::HashSet::new();
 
         // Priority 0: Cached close group peers (pre-trusted, highest priority).
@@ -2326,7 +2319,7 @@ impl P2PNode {
                     continue;
                 };
                 seen_addresses.insert(socket_addr);
-                parallel_addr_sets.push(vec![multiaddr.clone()]);
+                configured_addrs.push(multiaddr.clone());
             }
         }
 
@@ -2348,7 +2341,7 @@ impl P2PNode {
         };
 
         if serial_addr_sets.is_empty()
-            && parallel_addr_sets.is_empty()
+            && configured_addrs.is_empty()
             && snapshot_addr_sets.is_none()
         {
             info!("No bootstrap peers configured");
@@ -2360,7 +2353,7 @@ impl P2PNode {
         let identity_timeout = Duration::from_secs(BOOTSTRAP_IDENTITY_TIMEOUT_SECS);
         let mut successful_connections = 0;
         let cache_dial_candidates = serial_addr_sets.len();
-        let configured_dial_candidates = parallel_addr_sets.len();
+        let configured_dial_candidates = configured_addrs.len();
         let mut cache_dial_successes = 0usize;
         let mut configured_dial_successes = 0usize;
         let mut connected_peer_ids: Vec<PeerId> = Vec::new();
@@ -2369,7 +2362,13 @@ impl P2PNode {
         let client_mode = matches!(self.config.mode, NodeMode::Client);
         for (expected_peer_id, addrs) in &serial_addr_sets {
             if let Some(peer_id) = self
-                .dial_bootstrap_addr_set(addrs, identity_timeout, "cache", Some(*expected_peer_id))
+                .dht_manager()
+                .dial_bootstrap_addr_set(
+                    addrs,
+                    identity_timeout,
+                    "cache",
+                    &[Some(*expected_peer_id)],
+                )
                 .await
             {
                 successful_connections += 1;
@@ -2387,30 +2386,16 @@ impl P2PNode {
         // Phase B: concurrent dials of configured bootstrap peers, bounded by
         // `MAX_CONCURRENT_BOOTSTRAP_DIALS` to cap simultaneous QUIC+PQC
         // handshakes. Skipped entirely when a client has already hit its
-        // target during Phase A.
+        // target during Phase A. An entry that carries a peer ID is accepted
+        // only from the peer that proves that identity.
         if !client_mode || successful_connections < CLIENT_BOOTSTRAP_TARGET {
-            let mut parallel_stream =
-                futures::stream::iter(parallel_addr_sets.into_iter().map(|addrs| async move {
-                    self.dial_bootstrap_addr_set(&addrs, identity_timeout, "configured", None)
-                        .await
-                }))
-                .buffer_unordered(MAX_CONCURRENT_BOOTSTRAP_DIALS);
-            while let Some(result) = parallel_stream.next().await {
-                if let Some(peer_id) = result {
-                    successful_connections += 1;
-                    configured_dial_successes += 1;
-                    connected_peer_ids.push(peer_id);
-                    if client_mode && successful_connections >= CLIENT_BOOTSTRAP_TARGET {
-                        debug!(
-                            "Client bootstrap target reached ({successful_connections} peers) — cancelling pending dials"
-                        );
-                        break;
-                    }
-                }
-            }
-            // `parallel_stream` is dropped here when the `if` block exits,
-            // cancelling any in-flight futures inside `buffer_unordered`
-            // before we proceed to the DHT discovery phase below.
+            let configured_peer_ids = self
+                .dht_manager()
+                .dial_configured_bootstrap_peers(configured_addrs, successful_connections)
+                .await;
+            configured_dial_successes = configured_peer_ids.len();
+            successful_connections += configured_dial_successes;
+            connected_peer_ids.extend(configured_peer_ids);
         }
 
         // Phase C: the routing snapshot.
@@ -2446,13 +2431,14 @@ impl P2PNode {
                     if tokio::time::Instant::now() >= deadline {
                         return None;
                     }
-                    self.dial_bootstrap_addr_set(
-                        &addrs,
-                        identity_timeout,
-                        "routing_snapshot",
-                        Some(expected_peer_id),
-                    )
-                    .await
+                    self.dht_manager()
+                        .dial_bootstrap_addr_set(
+                            &addrs,
+                            identity_timeout,
+                            "routing_snapshot",
+                            &[Some(expected_peer_id)],
+                        )
+                        .await
                 },
             ))
             .buffer_unordered(MAX_CONCURRENT_SNAPSHOT_DIALS);
@@ -2562,84 +2548,6 @@ impl P2PNode {
         }
 
         Ok(())
-    }
-
-    /// Dial a single bootstrap peer's address set, stopping at the first
-    /// address that completes the identity handshake. Returns the remote peer's
-    /// cryptographic PeerId on success. Safe to call concurrently for different
-    /// peers.
-    async fn dial_bootstrap_addr_set(
-        &self,
-        addrs: &[MultiAddr],
-        identity_timeout: Duration,
-        source: &'static str,
-        expected_peer_id: Option<PeerId>,
-    ) -> Option<PeerId> {
-        for addr in addrs {
-            // Log the transport part only: a MultiAddr's Display appends
-            // `/p2p/<peer id>`, and no line here may tie a peer ID to its IP.
-            let log_addr = addr.transport();
-            // Bootstrap addresses come from operator-supplied seeds (CLI
-            // flags or config file). The local reachability classifier hasn't
-            // proven them yet, so log them as `Unverified` rather than
-            // `unknown`.
-            match self
-                .transport
-                .connect_peer_typed(addr, AddressType::Unverified)
-                .await
-            {
-                Ok(channel_id) => match self
-                    .transport
-                    .wait_for_peer_identity(&channel_id, identity_timeout)
-                    .await
-                {
-                    Ok(real_peer_id) => {
-                        if !bootstrap_peer_identity_matches(expected_peer_id, real_peer_id) {
-                            warn!(
-                                bootstrap_source = source,
-                                address = %log_addr,
-                                "Bootstrap cache identity mismatch; rejecting connection"
-                            );
-                            self.disconnect_channel(&channel_id).await;
-                            continue;
-                        }
-                        info!(
-                            bootstrap_source = source,
-                            outcome = "ok",
-                            address = %log_addr,
-                            "Bootstrap dial completed"
-                        );
-                        return Some(real_peer_id);
-                    }
-                    Err(e) => {
-                        info!(
-                            bootstrap_source = source,
-                            outcome = "identity_timeout",
-                            address = %log_addr,
-                            error = %e,
-                            "Bootstrap dial failed"
-                        );
-                        warn!(
-                            "Timeout waiting for identity from bootstrap peer {}: {}, \
-                             closing channel {}",
-                            log_addr, e, channel_id
-                        );
-                        self.disconnect_channel(&channel_id).await;
-                    }
-                },
-                Err(e) => {
-                    info!(
-                        bootstrap_source = source,
-                        outcome = "connect_error",
-                        address = %log_addr,
-                        error = %e,
-                        "Bootstrap dial failed"
-                    );
-                    warn!("Failed to connect to bootstrap peer {}: {}", log_addr, e);
-                }
-            }
-        }
-        None
     }
 
     /// Record how many peers the restore recovered from, and when.

@@ -17,7 +17,9 @@ as committed at HEAD, are darwin-node's at the revision: the same git trees,
 so every file is byte for byte the same, as committed. The workspace's
 `[patch]` builds darwin-node against this repository's copies, so a copy that
 drifted from darwin-node's would never show in a build, and a change to
-either copy alone, here or in darwin-node, fails this check.
+either copy alone, here or in darwin-node, fails this check. In the same way
+it checks that ant-core/resources/bootstrap_peers.toml, the starting peers, is
+darwin-node's resources/bootstrap_peers.toml at the revision, byte for byte.
 
 With --release, which release.yml runs before a client is published, it also
 checks that the revision is on darwin-node's main (a released node, never an
@@ -25,7 +27,8 @@ unmerged branch commit) and has NODE_RELEASE_1A, node release 1a's commit on
 that main, as an ancestor or is that commit.
 
     darwin-node-pin.py             check that the pins agree
-    darwin-node-pin.py --vendored  and that both vendored copies are darwin-node's
+    darwin-node-pin.py --vendored  and that both vendored copies and the starting
+                                   peers are darwin-node's
     darwin-node-pin.py --release   and that the revision may be released against
 
 Needs Python 3.11+ (tomllib), and git for --vendored.
@@ -44,6 +47,10 @@ NODE_REVISION = ROOT / "ant-core" / "browser-tests" / "node-revision"
 # crate, and the network library that dials a verified direct address before
 # a relay.
 VENDORED = ("vendor/ant-protocol", "vendor/saorsa-core")
+# The starting peers of the network, which both repositories ship: the file
+# here, and darwin-node's.
+STARTING_PEERS = "ant-core/resources/bootstrap_peers.toml"
+NODE_STARTING_PEERS = "resources/bootstrap_peers.toml"
 
 # The oldest darwin-node revision a client release may be tested against:
 # node release 1a's commit on darwin-node's main. Client release 1a's busy
@@ -142,8 +149,10 @@ def object_id(name, cwd):
 
 def check_vendored(repository, revision, root=ROOT):
     """Each of VENDORED in the repository at `root`, as committed at HEAD, is
-    darwin-node's at `revision`: the same git tree. Returns {copy: tree}."""
+    darwin-node's at `revision`: the same git tree. So is STARTING_PEERS, the
+    same git blob as NODE_STARTING_PEERS. Returns {copy: tree}."""
     ours = {copy: object_id(f"HEAD:{copy}", root) for copy in VENDORED}
+    our_peers = object_id(f"HEAD:{STARTING_PEERS}", root)
     lines = []
     with tempfile.TemporaryDirectory() as scratch:
         git("init", "--quiet", "--bare", scratch, cwd=scratch)
@@ -168,6 +177,17 @@ def check_vendored(repository, revision, root=ROOT):
                     lines.append(f"  only in darwin-node: {path}")
                 elif our_files[path] != their_files[path]:
                     lines.append(f"  differs: {path}")
+        their_peers = object_id(f"{revision}:{NODE_STARTING_PEERS}", scratch)
+        if our_peers is None:
+            lines.append(f"{STARTING_PEERS} is missing from HEAD here")
+        if their_peers is None:
+            lines.append(f"{NODE_STARTING_PEERS} is missing from darwin-node at {revision}")
+        if None not in (our_peers, their_peers) and our_peers != their_peers:
+            lines.append(
+                f"{STARTING_PEERS} at HEAD is not darwin-node's {NODE_STARTING_PEERS} at "
+                f"{revision}: copy darwin-node's file over {STARTING_PEERS} and commit it. If the "
+                "file here is the newer one, copy it to darwin-node and move the pin to that commit"
+            )
     if lines:
         raise Mismatch("\n".join(lines))
     return ours
@@ -220,6 +240,7 @@ def main(argv):
         if argv[1:] in (["--vendored"], ["--release"]):
             for copy, tree in check_vendored(repository, revision).items():
                 print(f"{copy} is darwin-node's at {revision} (tree {tree})")
+            print(f"{STARTING_PEERS} is darwin-node's {NODE_STARTING_PEERS} at {revision}")
         if argv[1:] == ["--release"]:
             check_release(repository, revision)
             print(f"darwin-node {revision} is on its main, and may be released against")

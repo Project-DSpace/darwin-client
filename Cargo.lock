@@ -946,7 +946,7 @@ dependencies = [
 [[package]]
 name = "ant-listings"
 version = "0.4.0"
-source = "git+https://github.com/Project-DSpace/darwin-node.git?rev=6e792ac53956b35abfef8215bc8964b463c180c3#6e792ac53956b35abfef8215bc8964b463c180c3"
+source = "git+https://github.com/Project-DSpace/darwin-node.git?rev=d934b24cbc2cb8f6afc6174edb80a4972147f4ce#d934b24cbc2cb8f6afc6174edb80a4972147f4ce"
 dependencies = [
  "ant-protocol",
  "postcard",
@@ -968,10 +968,10 @@ dependencies = [
 
 [[package]]
 name = "ant-node"
-version = "0.24.0+ds.22"
-source = "git+https://github.com/Project-DSpace/darwin-node.git?rev=6e792ac53956b35abfef8215bc8964b463c180c3#6e792ac53956b35abfef8215bc8964b463c180c3"
+version = "0.24.0+ds.23"
+source = "git+https://github.com/Project-DSpace/darwin-node.git?rev=d934b24cbc2cb8f6afc6174edb80a4972147f4ce#d934b24cbc2cb8f6afc6174edb80a4972147f4ce"
 dependencies = [
- "ant-listings 0.4.0 (git+https://github.com/Project-DSpace/darwin-node.git?rev=6e792ac53956b35abfef8215bc8964b463c180c3)",
+ "ant-listings 0.4.0 (git+https://github.com/Project-DSpace/darwin-node.git?rev=d934b24cbc2cb8f6afc6174edb80a4972147f4ce)",
  "ant-protocol",
  "bao",
  "blake3",
@@ -7361,7 +7361,7 @@ dependencies = [
 [[package]]
 name = "webrtc"
 version = "0.14.0"
-source = "git+https://github.com/Project-DSpace/darwin-node.git?rev=6e792ac53956b35abfef8215bc8964b463c180c3#6e792ac53956b35abfef8215bc8964b463c180c3"
+source = "git+https://github.com/Project-DSpace/darwin-node.git?rev=d934b24cbc2cb8f6afc6174edb80a4972147f4ce#d934b24cbc2cb8f6afc6174edb80a4972147f4ce"
 dependencies = [
  "arc-swap",
  "async-trait",

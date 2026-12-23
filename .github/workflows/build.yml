@@ -5,8 +5,9 @@
 # workflow artifact. Also checks that upstream's installers stay deleted, that
 # the vendored ant-listings and saorsa-core are the git objects their
 # VENDORED.md records, that the darwin-node revision the tests run is pinned
-# alike everywhere, with vendor/ant-protocol and vendor/saorsa-core equal to
-# its copies, and that the release gate holds (scripts/check-workflows.sh).
+# alike everywhere, with vendor/ant-protocol, vendor/saorsa-core and the
+# starting peers equal to its own, and that the release gate holds
+# (scripts/check-workflows.sh).
 #
 # The artifact is CI output, made whether or not test.yml's end-to-end and
 # browser tests pass: for trying a commit, not for deployment. Deployments
@@ -63,15 +64,17 @@ jobs:
             fi
           done
 
-      # vendor/saorsa-core is saorsa-core 0.30.0 from crates.io with only the
-      # dial order changed, as darwin-node vendors it
-      # (vendor/saorsa-core/VENDORED.md): the four patched files and the rest
+      # vendor/saorsa-core is saorsa-core 0.30.0 from crates.io, as darwin-node
+      # vendors it, with only the dial order changed, a peer's newer signed
+      # address record clearing its addresses' dial failures, and a configured
+      # peer accepted only with the peer ID its address names
+      # (vendor/saorsa-core/VENDORED.md): the five patched files and the rest
       # of the copy are the git objects that file records.
       - name: Check the vendored saorsa-core
         shell: bash
         run: |
           dir=vendor/saorsa-core
-          patched="src/client_routing.rs src/dht/core_engine.rs src/dht_network_manager.rs src/peer_record.rs"
+          patched="src/client_routing.rs src/dht/core_engine.rs src/dht_network_manager.rs src/network.rs src/peer_record.rs"
           fail=0
           check() {
             if [[ -z "$2" || "$3" != "$2" ]]; then
@@ -99,7 +102,9 @@ jobs:
       # vendor/saorsa-core, so a copy that drifted from darwin-node's would
       # never show in a build: the script fetches the revision and compares
       # each copy with darwin-node's as git trees, every file byte for byte as
-      # committed.
+      # committed. It compares ant-core/resources/bootstrap_peers.toml with
+      # darwin-node's resources/bootstrap_peers.toml in the same way: both
+      # programs ship the same starting peers.
       - name: One darwin-node revision, and vendor/ant-protocol and vendor/saorsa-core are its copies
         run: python3 scripts/darwin-node-pin.py --vendored
 

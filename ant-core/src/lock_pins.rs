@@ -1,6 +1,6 @@
 //! Versions the workspace lock must keep, read from the committed `Cargo.lock`,
 //! and the vendored saorsa-core it holds, which dials a peer's verified direct
-//! address before its relay.
+//! address before its relay and checks the identity of a starting peer.
 
 use ant_protocol::transport::{AddressType, DHTNode, MultiAddr, PeerId};
 
@@ -89,8 +89,8 @@ const SAORSA_CORE_COMMIT: &str = "5fdeea2faa6858574597716499ec806dd297befe";
 /// One saorsa-core, the vendored copy: `[patch.crates-io]` puts
 /// vendor/saorsa-core in place of crates.io's, so the lock holds it as a path
 /// package, without a `source`. The copy is saorsa-core 0.30.0's crates.io
-/// release with only the dial order changed (its VENDORED.md), built against
-/// the lock's one saorsa-transport (see the saorsa-transport pin above).
+/// release with only the changes its VENDORED.md describes, built against the
+/// lock's one saorsa-transport (see the saorsa-transport pin above).
 #[test]
 fn the_lock_has_one_saorsa_core_the_vendored_copy() {
     let manifest: toml::Value =
@@ -281,6 +281,49 @@ fn the_kad_lookup_dials_through_the_direct_first_plan() {
     assert!(
         include_str!("data/client/kad_get.rs").contains(".find_node_on_peer(peer, &self.address)"),
         "the kad read no longer asks FIND_NODE through find_node_on_peer"
+    );
+}
+
+/// Every address of the bundled starting peers names a peer ID, and the
+/// vendored copy accepts only the peer that proves it: the dial of the
+/// configured peers passes each address's own peer ID to the dial that checks
+/// it, both at the start and when a client that lost every connection dials
+/// them again. Upstream's saorsa-core accepts any peer that answers, so a
+/// re-vendoring that loses the check fails here.
+#[test]
+fn a_starting_peer_is_accepted_only_with_the_peer_id_its_address_names() {
+    let manager = include_str!("../../vendor/saorsa-core/src/dht_network_manager.rs");
+    for (signature, calls) in [
+        (
+            "pub async fn maybe_rebootstrap(",
+            "self.dial_configured_bootstrap_peers(",
+        ),
+        (
+            "async fn dial_configured_bootstrap_peers(",
+            "addr.peer_id().copied()",
+        ),
+        (
+            "async fn dial_configured_bootstrap_peers(",
+            ".dial_bootstrap_addr_set(",
+        ),
+        (
+            "async fn dial_bootstrap_addr_set(",
+            "bootstrap_peer_identity_matches(*expected,",
+        ),
+        (
+            "async fn dial_bootstrap_addr_set(",
+            "if !accepts(real_peer_id)",
+        ),
+    ] {
+        assert!(
+            function_body(manager, signature).contains(calls),
+            "vendor/saorsa-core: `{signature}` no longer has `{calls}`"
+        );
+    }
+    assert!(
+        include_str!("../../vendor/saorsa-core/src/network.rs")
+            .contains(".dial_configured_bootstrap_peers("),
+        "vendor/saorsa-core's start no longer dials the configured peers with the identity check"
     );
 }
 

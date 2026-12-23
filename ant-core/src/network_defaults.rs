@@ -1,6 +1,6 @@
 //! Release-bundled bootstrap multiaddresses and portable payment defaults.
 
-use ant_protocol::transport::MultiAddr;
+use ant_protocol::transport::{MultiAddr, PeerId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -17,8 +17,35 @@ const PAYMENT_NETWORK: &str = include_str!("../resources/payment_network.toml");
 pub struct BootstrapSeeds {
     /// Native QUIC multiaddresses, including any supplied peer identity.
     pub quic: Vec<MultiAddr>,
+    /// Native QUIC nodes by host name. `config::resolve_bootstrap_multiaddrs`
+    /// looks the names up, in native builds only.
+    #[serde(default)]
+    pub names: Vec<NamedSeed>,
     /// Complete certificate-pinned WebRTC Direct multiaddresses.
     pub webrtc: Vec<String>,
+}
+
+/// A node by host name, written `/dns4/<host name>/udp/<port>/quic/p2p/<peer ID>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NamedSeed {
+    /// The host name to look up, in lower case.
+    pub host: String,
+    /// The node's QUIC port.
+    pub port: u16,
+    /// The identity the node at that name must prove.
+    pub peer_id: PeerId,
+}
+
+impl std::fmt::Display for NamedSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "/dns4/{}/udp/{}/quic/p2p/{}",
+            self.host,
+            self.port,
+            self.peer_id.to_hex()
+        )
+    }
 }
 
 /// A configuration error detected before opening any network connection.
@@ -43,13 +70,40 @@ pub fn parse_quic_seed(value: &str) -> Result<MultiAddr, NetworkDefaultsError> {
     Ok(address)
 }
 
-/// Read both transport lists. Legacy `peers` is an alias for `quic`.
+/// Parse a node named by host name:
+/// `/dns4/<host name>/udp/<port>/quic/p2p/<peer ID>`. The peer ID is required:
+/// a name can point anywhere, so only the peer ID says which node must answer.
+pub fn parse_named_seed(value: &str) -> Result<NamedSeed, NetworkDefaultsError> {
+    let invalid = || {
+        NetworkDefaultsError(format!(
+            "{value:?} is not /dns4/<host name>/udp/<nonzero port>/quic/p2p/<peer ID>"
+        ))
+    };
+    let parts: Vec<&str> = value.split('/').collect();
+    let ["", "dns4", host, "udp", port, "quic", "p2p", peer_id] = parts.as_slice() else {
+        return Err(invalid());
+    };
+    let port = port.parse::<u16>().map_err(|_| invalid())?;
+    let is_name_byte = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.');
+    if port == 0 || host.is_empty() || !host.bytes().all(is_name_byte) {
+        return Err(invalid());
+    }
+    Ok(NamedSeed {
+        host: host.to_ascii_lowercase(),
+        port,
+        peer_id: PeerId::from_hex(peer_id).map_err(|_| invalid())?,
+    })
+}
+
+/// Read the three lists. Legacy `peers` is an alias for `quic`.
 pub fn parse_bootstrap_seeds(text: &str) -> Result<BootstrapSeeds, NetworkDefaultsError> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Input {
         #[serde(default, alias = "peers")]
         quic: Vec<String>,
+        #[serde(default)]
+        names: Vec<String>,
         #[serde(default)]
         webrtc: Vec<String>,
     }
@@ -63,6 +117,14 @@ pub fn parse_bootstrap_seeds(text: &str) -> Result<BootstrapSeeds, NetworkDefaul
         }
         quic.push(address);
     }
+    let mut names = Vec::new();
+    for value in input.names {
+        let named = parse_named_seed(&value)?;
+        if !seen.insert(named.to_string()) {
+            return Err(NetworkDefaultsError("duplicate named seed".into()));
+        }
+        names.push(named);
+    }
     let mut webrtc = Vec::new();
     for value in input.webrtc {
         let address = parse_webrtc_direct_multiaddr(&value)
@@ -73,7 +135,11 @@ pub fn parse_bootstrap_seeds(text: &str) -> Result<BootstrapSeeds, NetworkDefaul
         }
         webrtc.push(address);
     }
-    Ok(BootstrapSeeds { quic, webrtc })
+    Ok(BootstrapSeeds {
+        quic,
+        names,
+        webrtc,
+    })
 }
 
 /// The same resource shipped by native release archives.
@@ -145,8 +211,8 @@ mod tests {
     #[test]
     fn bundled_quic_seeds_are_both_nodes_of_every_server_with_their_peer_ids() {
         let seeds = bundled_bootstrap_seeds().unwrap();
-        assert_eq!(seeds.quic.len(), 16);
-        assert_eq!(seeds.webrtc.len(), 16);
+        assert_eq!(seeds.quic.len(), 12);
+        assert_eq!(seeds.webrtc.len(), 12);
         // Each node's browser address, by IP and port, and its peer ID.
         let browser: std::collections::HashMap<_, _> = seeds
             .webrtc
@@ -174,10 +240,10 @@ mod tests {
             assert!(ids.insert(*id), "{seed} repeats a peer ID");
             servers.insert(socket.ip());
         }
-        assert_eq!(servers.len(), 8);
+        assert_eq!(servers.len(), 6);
         // Seeds are dialled in order, a few at a time: every server's first
         // node comes before any server's second, so the first dials spread.
-        let (first, second) = seeds.quic.split_at(8);
+        let (first, second) = seeds.quic.split_at(6);
         let ips = |seeds: &[MultiAddr], port| {
             seeds
                 .iter()
@@ -190,6 +256,70 @@ mod tests {
         };
         assert_eq!(ips(first, 10000), servers);
         assert_eq!(ips(second, 10001), servers);
+    }
+
+    #[test]
+    fn bundled_names_are_both_nodes_of_five_hosts_with_their_peer_ids() {
+        let seeds = bundled_bootstrap_seeds().unwrap();
+        assert_eq!(seeds.names.len(), 10);
+        let hosts: HashSet<_> = seeds.names.iter().map(|named| &named.host).collect();
+        assert_eq!(hosts.len(), 5);
+        let ids: HashSet<_> = seeds.names.iter().map(|named| named.peer_id).collect();
+        assert_eq!(ids.len(), 10, "a peer ID is repeated");
+        // Every host's first node comes before any host's second.
+        let (first, second) = seeds.names.split_at(5);
+        assert!(first.iter().all(|named| named.port == 10000));
+        assert!(second.iter().all(|named| named.port == 10001));
+        // A node in both lists has the same port in both.
+        for named in &seeds.names {
+            for address in &seeds.quic {
+                if address.peer_id() == Some(&named.peer_id) {
+                    assert_eq!(address.port(), Some(named.port), "{named}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parses_names_and_requires_their_peer_ids() {
+        let id = "ab".repeat(32);
+        let entry = format!("/dns4/Seed1.example.org/udp/10000/quic/p2p/{id}");
+        let seeds = parse_bootstrap_seeds(&format!("names = [\"{entry}\"]")).unwrap();
+        assert!(seeds.quic.is_empty() && seeds.webrtc.is_empty());
+        assert_eq!(
+            seeds.names,
+            [NamedSeed {
+                host: "seed1.example.org".into(),
+                port: 10000,
+                peer_id: PeerId::from_bytes([0xab; 32]),
+            }]
+        );
+        assert_eq!(seeds.names[0].to_string(), entry.to_lowercase());
+
+        for invalid in [
+            "/dns4/seed1.example.org/udp/10000/quic".to_string(),
+            "/dns4/seed1.example.org/udp/10000/quic/p2p/".to_string(),
+            "/dns4/seed1.example.org/udp/10000/quic/p2p/abcd".to_string(),
+            format!("/dns4/seed1.example.org/udp/0/quic/p2p/{id}"),
+            format!("/dns4/seed1.example.org/udp/70000/quic/p2p/{id}"),
+            format!("/dns4/seed1.example.org/tcp/10000/quic/p2p/{id}"),
+            format!("/dns4//udp/10000/quic/p2p/{id}"),
+            format!("/dns4/seed1 example/udp/10000/quic/p2p/{id}"),
+            format!("/dns6/seed1.example.org/udp/10000/quic/p2p/{id}"),
+            format!("/ip4/192.0.2.1/udp/10000/quic/p2p/{id}"),
+            format!("{entry}/"),
+        ] {
+            let input = format!("names = [\"{invalid}\"]");
+            assert!(parse_bootstrap_seeds(&input).is_err(), "{invalid}");
+        }
+        // The same entry twice, a name among the addresses, an unknown key.
+        for input in [
+            format!("names = [\"{entry}\", \"{entry}\"]"),
+            format!("quic = [\"{entry}\"]"),
+            format!("name = [\"{entry}\"]"),
+        ] {
+            assert!(parse_bootstrap_seeds(&input).is_err(), "{input}");
+        }
     }
 
     #[test]
