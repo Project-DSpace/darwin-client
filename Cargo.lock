@@ -837,7 +837,7 @@ dependencies = [
 
 [[package]]
 name = "ant-cli"
-version = "0.3.13+ds.14"
+version = "0.3.13+ds.15"
 dependencies = [
  "ant-core",
  "anyhow",

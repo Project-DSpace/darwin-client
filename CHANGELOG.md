@@ -12,6 +12,17 @@ upstream 0.3.11 (ant-core 0.13.0) before it. Releases are tagged `vX.Y.Z+ds.N`, 
 version set to match; other builds are told apart by the commit `darwin --version` prints.
 Upstream's entries follow.
 
+- `v0.3.13+ds.15`, starting peers with a peer ID: ant-cli's version is 0.3.13+ds.15 (ant-core stays
+  0.15.0). The built-in starting peers (`ant-core/resources/bootstrap_peers.toml`, the same file as
+  darwin-node's) are 12 nodes by address and 10 entries by host name, each with its peer ID. A
+  native client accepts such a peer only when the node that answers proves that ID, and closes the
+  connection to any other node; the check also covers saved peers, a peers file and `--bootstrap`
+  when the address has a peer ID (`vendor/saorsa-core`, `src/network.rs` is the fifth patched file).
+  The host names are looked up together, for 3 seconds at most, so a starting node can change its
+  address without a release of the client. `darwin_bootstrap_peers.toml` accepts a list `names`, and
+  is used together with the built-in list when at least one of its entries has the peer ID of a node
+  in that list; a file without one belongs to another network and is used alone, as before. No
+  command, price, payment step or stored format changes.
 - `v0.3.13+ds.14`, a carried upload state: ant-cli's version is 0.3.13+ds.14 (ant-core stays
   0.15.0). An upload can add the paid proofs of a carried upload state, so an upload that one
   client paid to store and did not finish can be completed by another client without a second
